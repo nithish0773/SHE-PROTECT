@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ProtectHer" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/apple-touch-icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.svg" />
+  <title>ProtectHer Dashboard — She Protect</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body class="portal-body">
+  <header class="portal-topbar">
+    <a href="/" class="brand" style="color: #fff;">
+      <span class="brand-icon" style="background: rgba(255,255,255,0.2);">🛡️</span>
+      <span id="brand-title">ProtectHer</span>
+    </a>
+
+    <nav class="portal-nav" id="portal-nav"></nav>
+
+    <div style="display: flex; align-items: center; gap: 12px;">
+      <span id="live-clock" style="font-size: 0.85rem; opacity: 0.9;"></span>
+      <span id="user-pill" style="background: rgba(255,255,255,0.2); padding: 6px 14px; border-radius: 999px; font-weight: 600; font-size: 0.86rem;">Loading...</span>
+      <button id="logout-btn" class="portal-tab" style="border: 1px solid rgba(255,255,255,0.4);">↪ Logout</button>
+    </div>
+  </header>
+
+  <main class="portal-container">
+    <!-- USER: DASHBOARD (Fig 7.3) -->
+    <section id="view-dashboard" class="portal-view hidden">
+      <div class="welcome-banner">
+        <div>
+          <h1 style="font-size: 1.85rem; font-weight: 800;">Welcome back, <span id="dash-name">User</span> 👋</h1>
+          <p style="opacity: 0.92; margin-top: 4px;">Here's your safety overview for today. Stay safe, stay strong.</p>
+        </div>
+        <span class="status-badge" style="background: rgba(255,255,255,0.22); color: #fff; font-size: 0.88rem; padding: 8px 16px;">
+          ❤️ 24/7 Support Active
+        </span>
+      </div>
+
+      <div class="stats-4">
+        <div class="stat-card">
+          <div class="stat-icon" style="background: linear-gradient(135deg, #7c3aed, #6d28d9);">📄</div>
+          <div>
+            <div class="stat-value" id="stat-complaints">0</div>
+            <div class="stat-label">Total Complaints</div>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="background: linear-gradient(135deg, #f59e0b, #d97706);">🕒</div>
+          <div>
+            <div class="stat-value" id="stat-requests">0</div>
+            <div class="stat-label">Pending Requests</div>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="background: linear-gradient(135deg, #10b981, #059669);">🛡️</div>
+          <div>
+            <div class="stat-value" id="stat-sos" style="color: var(--emerald);">Inactive</div>
+            <div class="stat-label">SOS Status</div>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="background: linear-gradient(135deg, #ec4899, #db2777);">❤️</div>
+          <div>
+            <div class="stat-value" style="color: #db2777;">24/7</div>
+            <div class="stat-label">Support Available</div>
+          </div>
+        </div>
+      </div>
+
+      <h3 style="margin-bottom: 14px;">⚡ Quick Actions</h3>
+      <div class="quick-actions">
+        <div class="action-tile" data-nav="complaint">
+          <div class="stat-icon" style="margin: 0 auto 12px; background: #7c3aed;">📄</div>
+          <strong>Submit Complaint</strong>
+        </div>
+        <div class="action-tile" data-nav="legal">
+          <div class="stat-icon" style="margin: 0 auto 12px; background: #0284c7;">⚖️</div>
+          <strong>Request Lawyer</strong>
+        </div>
+        <div class="action-tile" data-nav="contacts">
+          <div class="stat-icon" style="margin: 0 auto 12px; background: #db2777;">👥</div>
+          <strong>Add Contact</strong>
+        </div>
+        <div class="action-tile" data-nav="sos" style="border-color: #fecaca; background: #fef2f2;">
+          <div class="stat-icon" style="margin: 0 auto 12px; background: #dc2626;">🚨</div>
+          <strong style="color: #b91c1c;">🚨 Voice &amp; Tap SOS</strong>
+        </div>
+      </div>
+
+      <div class="panel-card" id="dash-safety-status-card" style="border-color: #c7d2fe;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px;">
+          <div>
+            <h3 style="margin-bottom: 2px;">🗣️ Voice Guard &amp; Live Safety Status</h3>
+            <p style="font-size: 0.84rem; color: var(--muted);">Voice Guard listens hands-free only when enabled. Listening does NOT activate SOS.</p>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span id="dash-voice-badge" class="status-badge badge-amber">Standby (Off)</span>
+            <button type="button" id="dash-toggle-voice-btn" class="btn btn-emerald">Enable Voice Guard</button>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; font-size: 0.85rem;">
+          <div class="list-item" style="margin-bottom: 0; padding: 10px 12px;">
+            <div><div style="font-size: 0.75rem; color: var(--muted); font-weight: 700;">SOS STATUS</div><strong id="dash-sos-state" style="color: var(--emerald);">Inactive</strong></div>
+          </div>
+          <div class="list-item" style="margin-bottom: 0; padding: 10px 12px; border-left-color: #0284c7;">
+            <div><div style="font-size: 0.75rem; color: var(--muted); font-weight: 700;">GPS STATUS</div><strong id="dash-gps-status">Checking...</strong></div>
+          </div>
+          <div class="list-item" style="margin-bottom: 0; padding: 10px 12px; border-left-color: #f59e0b;">
+            <div><div style="font-size: 0.75rem; color: var(--muted); font-weight: 700;">EMAIL DELIVERY</div><strong id="dash-email-status">Checking...</strong></div>
+          </div>
+          <div class="list-item" style="margin-bottom: 0; padding: 10px 12px; border-left-color: #10b981;">
+            <div><div style="font-size: 0.75rem; color: var(--muted); font-weight: 700;">SMS DELIVERY</div><strong id="dash-sms-status">Checking...</strong></div>
+          </div>
+        </div>
+        <div id="dash-voice-transcript" style="font-size: 0.82rem; color: var(--muted); margin-top: 10px;">
+          Voice Guard is off. Enable it to listen hands-free for "HELP ME" (Level 1) or "HELP ME POLICE" (Level 2).
+        </div>
+      </div>
+
+      <div id="dash-active-sos-banner" class="panel-card hidden" style="border-color: #fca5a5; background: #fef2f2;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+          <div>
+            <strong id="dash-active-sos-title" style="color: #991b1b;">🚨 Active Emergency Alert</strong>
+            <div id="dash-active-sos-meta" style="font-size: 0.88rem; color: #7f1d1d; margin-top: 4px;"></div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <a id="dash-call-112-btn" href="tel:112" class="btn btn-danger hidden">📞 Call 112 (Emergency)</a>
+            <button type="button" class="btn btn-purple" data-nav="sos">Open SOS Console</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2-col">
+        <div class="panel-card">
+          <h3>💡 Safety Tips</h3>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;">
+            <div class="list-item" style="border-left-color: #7c3aed;">
+              <div><strong>Keep Your Phone Charged</strong><div style="font-size: 0.85rem; color: var(--muted);">Always ensure sufficient battery for emergencies.</div></div>
+            </div>
+            <div class="list-item" style="border-left-color: #db2777;">
+              <div><strong>Update Emergency Contacts</strong><div style="font-size: 0.85rem; color: var(--muted);">Keep your trusted contacts list updated and accessible.</div></div>
+            </div>
+            <div class="list-item" style="border-left-color: #059669;">
+              <div><strong>Enable Voice Guard</strong><div style="font-size: 0.85rem; color: var(--muted);">Speak your emergency phrase ("Help Me") for hands-free SOS.</div></div>
+            </div>
+            <div class="list-item" style="border-left-color: #4f46e5;">
+              <div><strong>Trust Your Instincts</strong><div style="font-size: 0.85rem; color: var(--muted);">If something feels wrong, trigger SOS or seek help immediately.</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <h3>📞 Emergency Numbers</h3>
+          <div class="list-item">
+            <div><strong>Police</strong><div style="font-size: 0.83rem; color: var(--muted);">Emergency Response</div></div>
+            <a href="tel:100" style="font-size: 1.35rem; font-weight: 800; color: var(--purple);">100</a>
+          </div>
+          <div class="list-item">
+            <div><strong>Women Helpline</strong><div style="font-size: 0.83rem; color: var(--muted);">24×7 Support</div></div>
+            <a href="tel:1091" style="font-size: 1.35rem; font-weight: 800; color: #db2777;">1091</a>
+          </div>
+          <div class="list-item">
+            <div><strong>National Emergency</strong><div style="font-size: 0.83rem; color: var(--muted);">Unified Dispatch</div></div>
+            <a href="tel:112" style="font-size: 1.35rem; font-weight: 800; color: var(--danger);">112</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- USER: PROFILE (Fig 7.4) -->
+    <section id="view-profile" class="portal-view hidden">
+      <h2 style="margin-bottom: 4px;">👤 My Profile</h2>
+      <p style="color: var(--muted); margin-bottom: 20px;">Manage your personal information, voice activation keywords, and account security.</p>
+
+      <div class="grid-2-col">
+        <div>
+          <div class="panel-card" style="text-align: center;">
+            <div id="profile-avatar" style="width: 82px; height: 82px; border-radius: 50%; margin: 0 auto 12px; background: linear-gradient(135deg, #7c3aed, #ec4899); color: #fff; font-size: 2rem; font-weight: 800; display: flex; align-items: center; justify-content: center;">U</div>
+            <h3 id="profile-card-name" style="margin-bottom: 4px;">User</h3>
+            <div id="profile-card-email" style="color: var(--muted); font-size: 0.9rem; margin-bottom: 10px;"></div>
+            <span class="status-badge badge-purple">🛡️ ProtectHer Member</span>
+            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 20px; padding-top: 16px; border-top: 1px solid #f1f5f9;">
+              <div><strong id="prof-stat-complaints">0</strong><div style="font-size: 0.75rem; color: var(--muted);">COMPLAINTS</div></div>
+              <div><strong id="prof-stat-contacts">0</strong><div style="font-size: 0.75rem; color: var(--muted);">CONTACTS</div></div>
+              <div><strong id="prof-stat-requests">0</strong><div style="font-size: 0.75rem; color: var(--muted);">REQUESTS</div></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <h3>ℹ️ Account Info</h3>
+            <div class="hero-metric-row"><span>User ID</span><strong id="prof-id">#1</strong></div>
+            <div class="hero-metric-row"><span>Account Type</span><strong id="prof-role" style="text-transform: capitalize;">User</strong></div>
+            <div class="hero-metric-row"><span>Member Since</span><strong id="prof-created">—</strong></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="panel-card">
+            <h3>✏️ Edit Profile &amp; Voice Keywords</h3>
+            <form id="profile-form">
+              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
+                <div class="form-group">
+                  <label for="prof-name-input">Full Name</label>
+                  <input id="prof-name-input" class="form-control" required />
+                </div>
+                <div class="form-group">
+                  <label for="prof-email-input">Email Address</label>
+                  <input id="prof-email-input" class="form-control" disabled />
+                </div>
+                <div class="form-group">
+                  <label for="prof-phone-input">Phone Number</label>
+                  <input id="prof-phone-input" class="form-control" />
+                </div>
+                <div class="form-group">
+                  <label for="prof-address-input">Address</label>
+                  <input id="prof-address-input" class="form-control" />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="prof-keywords-input">Custom Voice SOS Trigger Phrases (comma-separated)</label>
+                <input id="prof-keywords-input" class="form-control" placeholder="help me,save me,sos,bachao" />
+              </div>
+              <button type="submit" class="btn btn-purple">Save Changes</button>
+            </form>
+          </div>
+
+          <div class="panel-card" id="apk-server-card" style="display: none;">
+            <h3>🔗 Backend Server Connection (APK)</h3>
+            <p style="font-size: 0.84rem; color: var(--muted); margin-bottom: 10px;">Connect your APK to the SHE PROTECT backend server for automatic Gmail delivery and shared database sync. Leave blank for offline standalone mode.</p>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <input id="apk-server-url-input" class="form-control" style="flex: 1;" placeholder="http://192.168.1.10:3000 (or http://127.0.0.1:3000 via adb reverse)" />
+              <button type="button" id="test-apk-server-btn" class="btn btn-outline-emerald">Test Connection</button>
+              <button type="button" id="save-apk-server-btn" class="btn btn-purple">Save URL</button>
+            </div>
+            <div id="apk-server-test-status" style="font-size: 0.82rem; color: var(--muted); margin-top: 8px;"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>🔒 Change Password</h3>
+            <form id="password-form">
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px;">
+                <div class="form-group">
+                  <label for="cur-pass">Current Password</label>
+                  <input id="cur-pass" type="password" class="form-control" required />
+                </div>
+                <div class="form-group">
+                  <label for="new-pass">New Password</label>
+                  <input id="new-pass" type="password" class="form-control" required minlength="6" />
+                </div>
+                <div class="form-group">
+                  <label for="conf-pass">Confirm Password</label>
+                  <input id="conf-pass" type="password" class="form-control" required minlength="6" />
+                </div>
+              </div>
+              <button type="submit" class="btn" style="background: #f59e0b; color: #fff;">Update Password</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- USER: EMERGENCY CONTACTS (Fig 7.5) -->
+    <section id="view-contacts" class="portal-view hidden">
+      <h2 style="margin-bottom: 4px;">👥 Emergency Contacts</h2>
+      <p style="color: var(--muted); margin-bottom: 18px;">Manage your trusted safety network. Contacts receive instant SOS text alerts via Email &amp; SMS with live GPS location.</p>
+
+      <div class="grid-2-col">
+        <div class="panel-card">
+          <h3>➕ Add New Contact</h3>
+          <form id="contact-form">
+            <div class="form-group">
+              <label for="contact-name">Full Name</label>
+              <input id="contact-name" class="form-control" placeholder="Contact's full name" required />
+            </div>
+            <div class="form-group">
+              <label for="contact-phone">Phone Number</label>
+              <input id="contact-phone" class="form-control" placeholder="+91 9876543210" required />
+            </div>
+            <div class="form-group">
+              <label for="contact-email">Email Address (Optional, for SOS email alerts)</label>
+              <input id="contact-email" type="email" class="form-control" placeholder="email@example.com" />
+            </div>
+            <div class="form-group">
+              <label for="contact-rel">Relationship</label>
+              <select id="contact-rel" class="form-control" required>
+                <option value="">Select Relationship</option>
+                <option value="Mother">Mother</option>
+                <option value="Father">Father</option>
+                <option value="Sister">Sister</option>
+                <option value="Brother">Brother</option>
+                <option value="Friend">Friend</option>
+                <option value="Guardian">Guardian</option>
+              </select>
+            </div>
+            <div class="form-group" style="display: flex; align-items: center; gap: 8px;">
+              <input id="contact-fav" type="checkbox" style="width: 16px; height: 16px;" />
+              <label for="contact-fav" style="margin: 0; cursor: pointer;">⭐ Mark as Favourite Contact (prioritized in Level 1 &amp; Level 2 SOS)</label>
+            </div>
+            <button type="submit" class="btn btn-purple" style="width: 100%;">Add Emergency Contact</button>
+          </form>
+        </div>
+
+        <div class="panel-card">
+          <h3>📒 My Emergency Contacts</h3>
+          <div id="contacts-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- USER: SUBMIT COMPLAINT (Fig 7.6) -->
+    <section id="view-complaint" class="portal-view hidden">
+      <h2 style="margin-bottom: 4px;">📄 Submit Safety Complaint</h2>
+      <p style="color: var(--muted); margin-bottom: 18px;">🔒 Secure &amp; Confidential — Automatically assigned to the nearest Women Safety Police Cell.</p>
+
+      <div class="grid-2-col">
+        <div class="panel-card">
+          <h3>Complaint Details</h3>
+          <form id="complaint-form">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
+              <div class="form-group">
+                <label for="comp-title">Complaint Title</label>
+                <input id="comp-title" class="form-control" placeholder="Brief title of the incident" required />
+              </div>
+              <div class="form-group">
+                <label for="comp-category">Category</label>
+                <select id="comp-category" class="form-control" required>
+                  <option value="">Select Category</option>
+                  <option value="Public Harassment">Public Harassment</option>
+                  <option value="Stalking">Stalking</option>
+                  <option value="Domestic Violence">Domestic Violence</option>
+                  <option value="Workplace Harassment">Workplace Harassment</option>
+                  <option value="Cyber Harassment">Cyber Harassment</option>
+                  <option value="Physical Assault">Physical Assault</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="comp-desc">Detailed Description</label>
+              <textarea id="comp-desc" class="form-control" rows="4" placeholder="Describe what happened, when, who was involved, and any relevant details." required></textarea>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
+              <div class="form-group">
+                <label for="comp-date">Incident Date &amp; Time</label>
+                <input id="comp-date" type="datetime-local" class="form-control" required />
+              </div>
+              <div class="form-group">
+                <label for="comp-evidence">Upload Evidence (Optional — JPG, PNG, PDF, DOC Max 10MB)</label>
+                <input id="comp-evidence" type="file" class="form-control" />
+              </div>
+            </div>
+
+            <div class="form-group" style="background: #fdf4ff; padding: 14px; border-radius: 12px; border: 1px solid #f5d0fe;">
+              <label for="comp-location-text">📍 Incident Location</label>
+              <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                <input id="comp-location-text" class="form-control" style="flex: 1;" placeholder="Detecting GPS or type landmark / street address..." />
+                <button type="button" id="detect-comp-gps" class="btn btn-outline-emerald">Use Current GPS</button>
+              </div>
+              <div id="comp-gps-status" style="font-size: 0.82rem; color: var(--muted); margin-top: 6px;"></div>
+            </div>
+
+            <button type="submit" class="btn btn-purple" style="width: 100%; padding: 12px;">Submit Complaint</button>
+          </form>
+        </div>
+
+        <div>
+          <div class="panel-card">
+            <h3>ℹ️ Complaint Process</h3>
+            <div class="list-item"><div><strong>1. Submit</strong><div style="font-size: 0.84rem; color: var(--muted);">Fill out the form with all relevant details.</div></div></div>
+            <div class="list-item"><div><strong>2. Auto-Assignment</strong><div style="font-size: 0.84rem; color: var(--muted);">System assigns your case to a Women Safety Police officer.</div></div></div>
+            <div class="list-item"><div><strong>3. Investigation</strong><div style="font-size: 0.84rem; color: var(--muted);">Police review evidence and investigate your complaint.</div></div></div>
+            <div class="list-item"><div><strong>4. Resolution</strong><div style="font-size: 0.84rem; color: var(--muted);">Track live updates inside My Complaints.</div></div></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>⚠️ Guidelines</h3>
+            <p style="font-size: 0.88rem; color: var(--muted);">• Provide truthful and accurate details.<br>• If in immediate danger, trigger SOS or call 112/1091.<br>• All submissions are handled confidentially.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- USER: MY COMPLAINTS -->
+    <section id="view-my-complaints" class="portal-view hidden">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 10px;">
+        <div>
+          <h2>📋 My Submitted Complaints</h2>
+          <p style="color: var(--muted);">Track assignment status, police updates, and attached evidence.</p>
+        </div>
+        <button class="btn btn-purple" data-nav="complaint">+ New Complaint</button>
+      </div>
+      <div class="panel-card" id="my-complaints-list"></div>
+    </section>
+
+    <!-- USER: LEGAL ASSISTANCE CENTER (Fig 7.7) -->
+    <section id="view-legal" class="portal-view hidden">
+      <h2 style="margin-bottom: 4px;">⚖️ Legal Assistance Center</h2>
+      <p style="color: var(--muted); margin-bottom: 16px;">Connect with qualified lawyers and access instant awareness of your legal rights.</p>
+
+      <div style="background: #dcfce7; border: 1px solid #86efac; color: #166534; padding: 14px 18px; border-radius: 12px; margin-bottom: 20px; font-size: 0.92rem;">
+        <strong>ℹ️ Note:</strong> Emergency SOS works anytime immediately without waiting for approval. Connecting with a lawyer pairs your safety profile with dedicated legal representation.
+      </div>
+
+      <div class="grid-2-col">
+        <div>
+          <div class="panel-card">
+            <h3>👩‍⚖️ Available Legal Experts</h3>
+            <div id="lawyers-list"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>📘 Know Your Legal Rights &amp; Procedures</h3>
+            <div id="legal-rights-list"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="panel-card">
+            <h3>📨 My Legal Requests</h3>
+            <div id="my-legal-requests"></div>
+          </div>
+
+          <div class="panel-card">
+            <h3>🪜 Legal Process</h3>
+            <div class="list-item green-accent"><div><strong>1. Choose Lawyer</strong><div style="font-size: 0.84rem; color: var(--muted);">Select based on specialization and rating.</div></div></div>
+            <div class="list-item green-accent"><div><strong>2. Send Request</strong><div style="font-size: 0.84rem; color: var(--muted);">Include brief case notes for consultation.</div></div></div>
+            <div class="list-item green-accent"><div><strong>3. Receive Guidance</strong><div style="font-size: 0.84rem; color: var(--muted);">Review lawyer response &amp; step-by-step rights.</div></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLEAN EMERGENCY SOS VIEW -->
+    <section id="view-sos" class="portal-view hidden">
+      <div class="sos-layout">
+        <div class="sos-command-center">
+          <!-- A. SOS STATUS -->
+          <div class="sos-section-card">
+            <div class="sos-section-head">
+              <span class="sos-section-title">A. SOS STATUS</span>
+              <span id="sos-mode-label" class="sos-state-pill sos-inactive">● SOS INACTIVE</span>
+            </div>
+
+            <button type="button" id="sos-trigger-btn" class="sos-big-btn">
+              <span style="font-size: 2rem;">🔔</span>
+              <span>SOS</span>
+              <span style="font-size: 0.72rem; font-weight: 600; opacity: 0.9;">TAP FOR MANUAL SOS</span>
+            </button>
+
+            <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 8px;">
+              <button type="button" id="mark-safe-btn" class="btn btn-emerald hidden">✅ End SOS</button>
+              <a id="active-call-112-btn" href="tel:112" class="btn btn-danger hidden">📞 Call 112 (Emergency)</a>
+            </div>
+          </div>
+
+          <!-- B. VOICE GUARD -->
+          <div class="sos-section-card">
+            <div class="sos-section-head">
+              <div>
+                <span class="sos-section-title">B. VOICE GUARD</span>
+                <span id="mic-listening-indicator" class="mic-pill mic-off" style="margin-left: 8px;">● STANDBY</span>
+              </div>
+              <button type="button" id="toggle-voice-btn" class="btn btn-emerald" style="padding: 8px 14px; font-size: 0.84rem;">
+                Enable Voice Guard
+              </button>
+            </div>
+
+            <div class="voice-telemetry-grid">
+              <div>
+                <span class="voice-telemetry-label">Voice Guard</span>
+                <div id="voice-guard-state-display" class="voice-telemetry-value">Standby (Off)</div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Recognized Command</span>
+                <div id="recognized-command-display" class="voice-telemetry-value">None yet</div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Emergency Level</span>
+                <div><span id="emergency-level-badge" class="level-badge level-standby">Standby</span></div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Voice Commands</span>
+                <div style="font-size: 0.78rem; color: #cbd5e1;"><code>"HELP ME"</code> (L1) • <code>"HELP ME POLICE"</code> (L2)<span id="voice-keywords-display" class="hidden"></span></div>
+              </div>
+            </div>
+
+            <div id="voice-transcript" style="margin-top: 10px; font-size: 0.82rem; color: #cbd5e1;">
+              Voice Guard is in standby. Enable it to listen hands-free without pressing SOS.
+            </div>
+
+            <div id="voice-cancel-wrap" class="voice-cancel-box hidden">
+              <div id="voice-countdown-text" style="font-weight: 700; color: #fef08a; margin-bottom: 10px;">
+                Command detected — confirming...
+              </div>
+              <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                <button type="button" id="cancel-voice-sos-btn" class="btn" style="background: #27272a; color: #fff; border: 1px solid #52525b;">✕ Cancel</button>
+                <button type="button" id="send-now-voice-sos-btn" class="btn btn-danger">🚨 Send Now</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- C. LIVE LOCATION -->
+          <div class="sos-section-card">
+            <div class="sos-section-head">
+              <span class="sos-section-title">C. LIVE LOCATION</span>
+              <span id="gps-state-badge" class="mic-pill mic-off">Acquiring...</span>
+            </div>
+            <div id="gps-banner" style="font-size: 0.86rem; color: #e4e4e7; text-align: left;">
+              Acquiring GPS coordinates...
+            </div>
+          </div>
+
+          <!-- D. EMERGENCY NOTIFICATIONS -->
+          <div class="sos-section-card">
+            <div class="sos-section-head">
+              <span class="sos-section-title">D. EMERGENCY NOTIFICATIONS</span>
+            </div>
+            <div style="display: grid; gap: 8px; text-align: left; font-size: 0.86rem;">
+              <div class="sos-notif-row">
+                <span style="color: #a1a1aa; font-weight: 700;">Email</span>
+                <span id="sos-email-status" style="color: #fde047;">Checking...</span>
+              </div>
+              <div class="sos-notif-row">
+                <span style="color: #a1a1aa; font-weight: 700;">SMS</span>
+                <span id="sos-sms-status" style="color: #fde047;">Checking...</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- E. ACTIVE EMERGENCY -->
+          <div id="active-sos-controls" class="sos-section-card hidden" style="border-color: #ef4444; background: rgba(127, 29, 29, 0.28);">
+            <div class="sos-section-head">
+              <span class="sos-section-title" style="color: #fecaca;">E. ACTIVE EMERGENCY</span>
+              <span id="active-sos-status" class="level-badge level-2">Active</span>
+            </div>
+            <div class="voice-telemetry-grid" style="margin-top: 4px; border-top: none; padding-top: 0;">
+              <div>
+                <span class="voice-telemetry-label">Alert ID</span>
+                <div id="active-sos-id" class="voice-telemetry-value">—</div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Emergency Level</span>
+                <div id="active-sos-level" class="voice-telemetry-value">—</div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Trigger Source</span>
+                <div id="active-sos-trigger" class="voice-telemetry-value">—</div>
+              </div>
+              <div>
+                <span class="voice-telemetry-label">Date &amp; Time</span>
+                <div id="active-sos-time" class="voice-telemetry-value">—</div>
+              </div>
+            </div>
+            <div style="margin-top: 12px; display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;">
+              <button type="button" id="active-end-sos-btn" class="btn btn-emerald">✅ End SOS</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sos-side-panel">
+          <h3 style="color: #fca5a5; margin-bottom: 4px;">EMERGENCY DETAILS</h3>
+          <p style="font-size: 0.84rem; color: #a1a1aa; margin-bottom: 16px;">Optional message sent with your GPS location (no audio is recorded or sent).</p>
+
+          <div class="form-group">
+            <label for="sos-desc" style="color: #e4e4e7;">SHORT EMERGENCY MESSAGE</label>
+            <textarea id="sos-desc" class="form-control" rows="3" placeholder="Optional emergency message..."></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="sos-evidence" style="color: #e4e4e7;">ATTACH FILE (Optional — JPG, PNG, PDF)</label>
+            <input id="sos-evidence" type="file" class="form-control" />
+          </div>
+
+          <div style="margin-top: 16px;">
+            <div style="font-size: 0.78rem; color: #a1a1aa; font-weight: 700; margin-bottom: 8px;">QUICK DIAL HOTLINES (INDIA)</div>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px;">
+              <a href="tel:112" class="btn btn-danger">🆘 Emergency (112)</a>
+              <a href="tel:100" class="btn" style="background: #991b1b; color: #fff;">🚓 Police (100)</a>
+              <a href="tel:1091" class="btn" style="background: #db2777; color: #fff;">👩 Helpline (1091)</a>
+            </div>
+          </div>
+
+          <div style="margin-top: 20px;">
+            <div style="font-size: 0.78rem; color: #a1a1aa; font-weight: 700; margin-bottom: 8px;">ALERT HISTORY &amp; AUDIT LOG</div>
+            <div id="sos-history-list" style="max-height: 280px; overflow-y: auto; font-size: 0.83rem;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- POLICE ROLE VIEW -->
+    <section id="view-police" class="portal-view hidden">
+      <div class="welcome-banner" style="background: linear-gradient(90deg, #1e3a8a, #3b82f6);">
+        <div>
+          <h2>🚓 Police Emergency &amp; Complaint Command</h2>
+          <p>Monitor live SOS alerts, listen to voice evidence, and update complaint investigations.</p>
+        </div>
+      </div>
+      <div class="panel-card">
+        <h3>🚨 Live &amp; Recent SOS Alerts</h3>
+        <div id="police-sos-list"></div>
+      </div>
+      <div class="panel-card">
+        <h3>📋 Safety Complaints Queue</h3>
+        <div id="police-complaints-list"></div>
+      </div>
+    </section>
+
+    <!-- LAWYER ROLE VIEW -->
+    <section id="view-lawyer" class="portal-view hidden">
+      <div class="welcome-banner" style="background: linear-gradient(90deg, #065f46, #10b981);">
+        <div>
+          <h2>⚖️ Lawyer Legal Support Desk</h2>
+          <p>Review incoming user assistance requests, accept cases, and provide legal guidance.</p>
+        </div>
+      </div>
+      <div class="panel-card">
+        <h3>📨 Assigned Legal Requests</h3>
+        <div id="lawyer-requests-list"></div>
+      </div>
+    </section>
+
+    <!-- ADMIN ROLE VIEW -->
+    <section id="view-admin" class="portal-view hidden">
+      <div class="welcome-banner" style="background: linear-gradient(90deg, #1e1b4b, #4338ca);">
+        <div>
+          <h2>⚙️ Platform Administration Console</h2>
+          <p>Manage registered accounts, monitor SOS dispatches, complaints, and notification logs.</p>
+        </div>
+      </div>
+      <div class="panel-card">
+        <h3>👥 Registered Accounts</h3>
+        <div id="admin-users-list"></div>
+      </div>
+      <div class="panel-card">
+        <h3>📨 SOS Notification Delivery Logs</h3>
+        <div id="admin-logs-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast-banner hidden"></div>
+
+  <script src="/js/standalone-api.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

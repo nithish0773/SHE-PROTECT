@@ -1,0 +1,9 @@
+{
+  "java.project.sourcePaths": [
+    "android-app/src",
+    "android-app/build/gen"
+  ],
+  "java.project.referencedLibraries": [
+    "C:\\Users\\user\\AppData\\Local\\Android\\Sdk\\platforms\\android-34\\android.jar"
+  ]
+}

@@ -1,0 +1,10 @@
+node_modules/
+.env
+data/
+uploads/
+android-app/build/
+android-app/*.keystore
+android-app/dist/*.idsig
+*.log
+.DS_Store
+Thumbs.db

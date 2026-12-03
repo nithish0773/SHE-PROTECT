@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ProtectHer" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/apple-touch-icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.svg" />
+  <title>Sign In — ProtectHer (She Protect)</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div class="auth-split">
+    <div class="auth-left">
+      <div>
+        <a href="/" class="brand" style="color: #fff; margin-bottom: 42px;">
+          <span class="brand-icon" style="background: #6366f1;">🛡️</span>
+          <span>ProtectHer</span>
+        </a>
+        <h1 style="font-size: 2.3rem; font-weight: 800; line-height: 1.2;">
+          Welcome <span style="color: #93c5fd;">back</span>
+        </h1>
+        <p style="color: #cbd5e1; margin-top: 12px; max-width: 440px;">
+          Sign in to access your dashboard, manage complaints, trigger voice-activated SOS alerts, and connect with legal support — all in one place.
+        </p>
+
+        <div class="auth-feature-list">
+          <div class="auth-feature-item">🔔 One-tap &amp; voice-activated SOS alerts to police &amp; contacts</div>
+          <div class="auth-feature-item">⚖️ Instant access to verified legal professionals &amp; rights guide</div>
+          <div class="auth-feature-item">📄 File and track safety complaints with uploaded evidence</div>
+          <div class="auth-feature-item">📍 Real-time GPS &amp; audio evidence sharing with trusted contacts</div>
+        </div>
+      </div>
+
+      <div style="font-size: 0.85rem; color: #94a3b8;">
+        Emergency Helplines: 112 (Emergency) • 1091 (Women Helpline) • 100 (Police)
+      </div>
+    </div>
+
+    <div class="auth-right">
+      <div class="auth-box">
+        <div id="login-view">
+          <h2 style="font-size: 1.75rem; font-weight: 800; margin-bottom: 6px;">Sign in to your account</h2>
+          <p style="color: var(--muted); font-size: 0.92rem; margin-bottom: 22px;">
+            Enter your credentials to continue.
+          </p>
+
+          <form id="login-form">
+            <div class="form-group">
+              <label for="login-email">Email Address</label>
+              <input id="login-email" type="email" class="form-control" placeholder="you@example.com" required />
+            </div>
+            <div class="form-group">
+              <label for="login-password">Password</label>
+              <input id="login-password" type="password" class="form-control" placeholder="Enter your password" required />
+            </div>
+
+            <div style="font-size: 0.82rem; color: var(--muted); text-align: center; margin-top: 10px;">
+              Sign in as
+            </div>
+            <div class="role-grid" id="login-role-grid">
+              <button type="button" class="role-btn active" data-role="user">👤<span>User</span></button>
+              <button type="button" class="role-btn" data-role="police">🛡️<span>Police</span></button>
+              <button type="button" class="role-btn" data-role="lawyer">⚖️<span>Lawyer</span></button>
+              <button type="button" class="role-btn" data-role="admin">⚙️<span>Admin</span></button>
+            </div>
+
+            <button type="submit" class="btn btn-purple" style="width: 100%; padding: 12px;">Sign In</button>
+          </form>
+
+          <div style="text-align: center; margin-top: 16px; font-size: 0.9rem; color: var(--muted);">
+            Don't have an account? <a href="#" id="show-register" style="color: var(--indigo); font-weight: 600;">Create one</a>
+          </div>
+
+          <div id="apk-login-server-wrap" class="demo-box" style="display: none; margin-top: 12px;">
+            <label for="apk-login-server-url" style="display: block; font-weight: 700; margin-bottom: 6px;">🔗 Backend Server URL (Required for Gmail Delivery)</label>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <input id="apk-login-server-url" type="url" class="form-control" placeholder="http://192.168.1.10:3000" style="flex: 1; padding: 8px 10px; font-size: 0.82rem;" />
+              <button type="button" id="apk-login-server-test" class="btn btn-outline-emerald" style="padding: 8px 10px; font-size: 0.8rem;">Test</button>
+              <button type="button" id="apk-login-server-save" class="btn btn-purple" style="padding: 8px 12px; font-size: 0.8rem;">Save</button>
+            </div>
+            <div id="apk-login-server-status" style="font-size: 0.76rem; color: var(--muted); margin-top: 4px;">Leave blank for offline mode, or enter your server URL (use http://127.0.0.1:3000 with adb reverse).</div>
+          </div>
+
+          <div class="demo-box">
+            <strong>Quick Demo Sign-In (Password: <code>Password@123</code>)</strong>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+              <button type="button" class="btn btn-ghost demo-fill" data-email="user@protecther.local" data-role="user" style="padding: 6px 10px; border: 1px solid #cbd5e1; font-size: 0.78rem;">Fill User</button>
+              <button type="button" class="btn btn-ghost demo-fill" data-email="police@protecther.local" data-role="police" style="padding: 6px 10px; border: 1px solid #cbd5e1; font-size: 0.78rem;">Fill Police</button>
+              <button type="button" class="btn btn-ghost demo-fill" data-email="lawyer@protecther.local" data-role="lawyer" style="padding: 6px 10px; border: 1px solid #cbd5e1; font-size: 0.78rem;">Fill Lawyer</button>
+              <button type="button" class="btn btn-ghost demo-fill" data-email="admin@protecther.local" data-role="admin" style="padding: 6px 10px; border: 1px solid #cbd5e1; font-size: 0.78rem;">Fill Admin</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="register-view" class="hidden">
+          <h2 style="font-size: 1.75rem; font-weight: 800; margin-bottom: 6px;">Create your account</h2>
+          <p style="color: var(--muted); font-size: 0.92rem; margin-bottom: 20px;">
+            Join ProtectHer for 24/7 voice-activated safety &amp; legal support.
+          </p>
+
+          <form id="register-form">
+            <div class="form-group">
+              <label for="reg-name">Full Name</label>
+              <input id="reg-name" type="text" class="form-control" placeholder="Your full name" required />
+            </div>
+            <div class="form-group">
+              <label for="reg-email">Email Address</label>
+              <input id="reg-email" type="email" class="form-control" placeholder="you@example.com" required />
+            </div>
+            <div class="form-group">
+              <label for="reg-phone">Phone Number</label>
+              <input id="reg-phone" type="text" class="form-control" placeholder="+91 9876543210" />
+            </div>
+            <div class="form-group">
+              <label for="reg-role">Account Role</label>
+              <select id="reg-role" class="form-control">
+                <option value="user">User (Citizen Protection)</option>
+                <option value="lawyer">Lawyer (Legal Advocate)</option>
+                <option value="police">Police Officer</option>
+              </select>
+            </div>
+            <div class="form-group hidden" id="reg-spec-group">
+              <label for="reg-spec">Legal Specialization</label>
+              <input id="reg-spec" type="text" class="form-control" placeholder="e.g. Women Rights & Criminal Law" />
+            </div>
+            <div class="form-group">
+              <label for="reg-password">Password (min 6 characters)</label>
+              <input id="reg-password" type="password" class="form-control" placeholder="Create a strong password" required minlength="6" />
+            </div>
+            <button type="submit" class="btn btn-emerald" style="width: 100%; padding: 12px;">Create Account</button>
+          </form>
+
+          <div style="text-align: center; margin-top: 16px; font-size: 0.9rem; color: var(--muted);">
+            Already have an account? <a href="#" id="show-login" style="color: var(--indigo); font-weight: 600;">Sign in</a>
+          </div>
+        </div>
+
+        <div id="auth-error" style="color: var(--danger); font-size: 0.88rem; margin-top: 12px; font-weight: 600;"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/standalone-api.js"></script>
+  <script src="/js/login.js"></script>
+</body>
+</html>
