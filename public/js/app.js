@@ -3,7 +3,8 @@ const state = {
   stats: null,
   messagingStatus: null,
   currentView: 'dashboard',
-  coords: { lat: null, lng: null, source: 'none', error: '' },
+  coords: { lat: null, lng: null, source: 'none', error: '', updatedAt: 0 },
+  backendOffline: false,
   activeSosId: null,
   activeSosLevel: 0,
   trackingTimer: null,
@@ -18,8 +19,101 @@ const state = {
   recentSpeech: { text: '', at: 0 },
   lastEmailStatus: '',
   lastSmsStatus: '',
-  nativeSmsTracker: { total: 0, ok: 0, failed: 0, lastError: '' }
+  nativeSmsTracker: { total: 0, ok: 0, failed: 0, lastError: '' },
+  contacts: [],
+  cmdTest: { active: false, targetLevel: null, testedL1For: '', testedL2For: '', webRec: null }
 };
+
+const DEFAULT_LEVEL1_CMD = 'HELP ME';
+const DEFAULT_LEVEL2_CMD = 'HELP ME POLICE';
+const COMMON_FALSE_TRIGGER_WORDS = new Set([
+  'help', 'police', 'hey', 'hi', 'hello', 'ok', 'okay', 'yes', 'no', 'stop', 'start', 'call', 'phone', 'home', 'go', 'come', 'please', 'sorry', 'wait'
+]);
+
+function normalizeVoicePhraseClient(value = '') {
+  return String(value || '')
+    .toUpperCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getConfiguredCommands() {
+  return {
+    level1Command: normalizeVoicePhraseClient(state.user?.level1_command) || DEFAULT_LEVEL1_CMD,
+    level2Command: normalizeVoicePhraseClient(state.user?.level2_command) || DEFAULT_LEVEL2_CMD,
+    customKeywords: state.user?.voice_keywords || ''
+  };
+}
+
+function validateVoiceCommandsClient(rawL1, rawL2) {
+  const level1 = normalizeVoicePhraseClient(rawL1);
+  const level2 = normalizeVoicePhraseClient(rawL2);
+  const errors = [];
+  const warnings = [];
+  if (!level1 || !level2) {
+    errors.push('Both Level 1 and Level 2 voice commands are required.');
+  } else {
+    if (level1.length < 2 || level1.length > 50 || level2.length < 2 || level2.length > 50) {
+      errors.push('Each command must be between 2 and 50 characters.');
+    }
+    const w1 = level1.split(' ').filter(Boolean);
+    const w2 = level2.split(' ').filter(Boolean);
+    if (w1.length > 6 || w2.length > 6) {
+      errors.push('Each command may contain at most 6 words.');
+    }
+    if (level1 === level2) {
+      errors.push('Level 1 and Level 2 commands must be different.');
+    }
+    const esc2 = level2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (level1 !== level2 && new RegExp(`(^|\\s)${esc2}(\\s|$)`).test(level1)) {
+      errors.push('Level 1 command cannot contain the Level 2 command.');
+    }
+    let singleWordDetected = false;
+    if (w1.length === 1) {
+      singleWordDetected = true;
+      warnings.push(`Level 1 ("${level1}") is a single-word command and can accidentally trigger during everyday speech.`);
+    }
+    if (w2.length === 1) {
+      singleWordDetected = true;
+      warnings.push(`Level 2 ("${level2}") is a single-word command and can accidentally escalate emergency alerts.`);
+    }
+    if (COMMON_FALSE_TRIGGER_WORDS.has(level1.toLowerCase()) || COMMON_FALSE_TRIGGER_WORDS.has(level2.toLowerCase())) {
+      warnings.push('Common everyday words increase accidental activation risk.');
+    }
+    const sim = level1 === level2 || (w1.length === w2.length && w1.filter((w, i) => w !== w2[i]).length <= 1 && w1.length > 1);
+    if (sim && level1 !== level2) {
+      warnings.push('Level 1 and Level 2 sound very similar — make them clearly distinguishable.');
+    }
+    return { valid: errors.length === 0, errors, warnings, level1, level2, singleWordDetected };
+  }
+  return { valid: false, errors, warnings, level1, level2, singleWordDetected: false };
+}
+
+function syncNativeBridgeContext(activeSosObj = null) {
+  if (!window.ProtectHerVoice) return;
+  try {
+    const cmds = getConfiguredCommands();
+    window.ProtectHerVoice.setCommandConfigJson?.(JSON.stringify(cmds));
+    window.ProtectHerVoice.setSessionContextJson?.(
+      JSON.stringify({
+        serverUrl: (localStorage.getItem('protecther_server_url') || '').trim(),
+        authToken: (localStorage.getItem('protecther_auth_token') || '').trim(),
+        userId: state.user?.id || 0,
+        userName: state.user?.full_name || 'SHE PROTECT User',
+        contacts: state.contacts || []
+      })
+    );
+    const activePayload = activeSosObj !== undefined ? activeSosObj : state.stats?.activeSos;
+    if (activePayload) {
+      window.ProtectHerVoice.syncActiveSosJson?.(JSON.stringify(activePayload));
+    } else if (!state.activeSosId) {
+      window.ProtectHerVoice.syncActiveSosJson?.('');
+    }
+  } catch {
+    // Ignore bridge sync issues outside Android
+  }
+}
 
 function showToast(message, type = 'success') {
   const el = document.getElementById('toast');
@@ -96,25 +190,35 @@ async function applyDetectedLocation(targetStatusEl, statusPrefix, options = {})
   }
 }
 
+function isCoordsFresh() {
+  if (state.coords.source !== 'gps' || state.coords.lat === null || state.coords.lng === null) return false;
+  if (Math.abs(state.coords.lat) < 0.0001 && Math.abs(state.coords.lng) < 0.0001) return false;
+  return Date.now() - (state.coords.updatedAt || 0) <= 120000;
+}
+
 function readNativeLocationFallback(targetStatusEl, options = {}) {
   try {
     const raw = window.ProtectHerLocation?.getLastLocationJson?.();
-    if (!raw) return false;
+    if (!raw) return { ok: false, reason: '' };
     const parsed = JSON.parse(raw);
-    if (Number.isFinite(parsed.lat) && Number.isFinite(parsed.lng)) {
+    if (parsed && parsed.available && Number.isFinite(parsed.lat) && Number.isFinite(parsed.lng) && (parsed.ageMs ?? 0) <= 120000) {
+      if (Math.abs(parsed.lat) < 0.0001 && Math.abs(parsed.lng) < 0.0001) {
+        return { ok: false, reason: 'Invalid GPS coordinates (0, 0)' };
+      }
       state.coords = {
         lat: Number(parsed.lat.toFixed(6)),
         lng: Number(parsed.lng.toFixed(6)),
         source: 'gps',
-        error: ''
+        error: '',
+        updatedAt: parsed.timestampMs || (Date.now() - (parsed.ageMs || 0))
       };
-      applyDetectedLocation(targetStatusEl, 'Device GPS locked', options);
-      return true;
+      applyDetectedLocation(targetStatusEl, 'GPS Locked', options);
+      return { ok: true, reason: '' };
     }
+    return { ok: false, reason: parsed?.reason || '' };
   } catch {
-    // Ignore native location parse failures
+    return { ok: false, reason: '' };
   }
-  return false;
 }
 
 function requestBrowserPosition(enableHighAccuracy, timeout, maximumAge) {
@@ -129,20 +233,26 @@ function requestBrowserPosition(enableHighAccuracy, timeout, maximumAge) {
 
 async function detectLocation(targetStatusEl, options = {}) {
   if (targetStatusEl) {
-    targetStatusEl.textContent = '📡 Detecting current GPS...';
+    targetStatusEl.textContent = '📡 Detecting fresh GPS fix...';
   }
   window.ProtectHerLocation?.requestFreshLocation?.();
 
-  const nativeOk = readNativeLocationFallback(targetStatusEl, options);
+  const nativeCheck = readNativeLocationFallback(targetStatusEl, options);
   if (!navigator.geolocation) {
-    if (!nativeOk) {
-      state.coords = { lat: null, lng: null, source: 'error', error: 'Geolocation unavailable on this device.' };
+    if (!nativeCheck.ok) {
+      state.coords = {
+        lat: null,
+        lng: null,
+        source: 'error',
+        error: nativeCheck.reason || 'Geolocation unavailable on this device.',
+        updatedAt: 0
+      };
       updateGpsBanner();
       if (targetStatusEl) {
-        targetStatusEl.textContent = 'GPS unavailable on this device. Enter landmark or street address manually.';
+        targetStatusEl.textContent = `${state.coords.error} Enter landmark or street address manually.`;
       }
     }
-    return nativeOk;
+    return nativeCheck.ok;
   }
 
   let pos = null;
@@ -151,7 +261,6 @@ async function detectLocation(targetStatusEl, options = {}) {
     pos = await requestBrowserPosition(true, 6000, 15000);
   } catch (err) {
     lastError = err;
-    // Retry with coarse/Wi-Fi location when high-accuracy GPS times out or is unavailable
     if (err?.code !== 1) {
       try {
         pos = await requestBrowserPosition(false, 8000, 60000);
@@ -162,28 +271,35 @@ async function detectLocation(targetStatusEl, options = {}) {
     }
   }
 
-  if (pos) {
+  if (pos && (Math.abs(pos.coords.latitude) >= 0.0001 || Math.abs(pos.coords.longitude) >= 0.0001)) {
     state.coords = {
       lat: Number(pos.coords.latitude.toFixed(6)),
       lng: Number(pos.coords.longitude.toFixed(6)),
       source: 'gps',
-      error: ''
+      error: '',
+      updatedAt: pos.timestamp || Date.now()
     };
-    await applyDetectedLocation(targetStatusEl, 'GPS locked', options);
+    await applyDetectedLocation(targetStatusEl, 'GPS Locked', options);
     return true;
   }
 
-  if (readNativeLocationFallback(targetStatusEl, options)) {
+  // Re-check native location in case requestFreshLocation resolved during browser timeout
+  const nativeRetry = readNativeLocationFallback(targetStatusEl, options);
+  if (nativeRetry.ok) {
     return true;
   }
 
-  let errorMsg = 'GPS unavailable on this device.';
+  let errorMsg = nativeRetry.reason || nativeCheck.reason || 'GPS unavailable on this device.';
   if (lastError?.code === 1) {
     errorMsg = 'Location permission denied.';
+  } else if (lastError?.code === 2 && !nativeRetry.reason) {
+    errorMsg = 'GPS / Location unavailable.';
+  } else if (lastError?.code === 3 && !nativeRetry.reason) {
+    errorMsg = 'GPS signal timed out (no fresh fix).';
   } else if (!window.isSecureContext) {
     errorMsg = 'GPS requires HTTPS or localhost.';
   }
-  state.coords = { lat: null, lng: null, source: 'error', error: errorMsg };
+  state.coords = { lat: null, lng: null, source: 'error', error: errorMsg, updatedAt: 0 };
   updateGpsBanner();
   if (targetStatusEl) {
     targetStatusEl.textContent = `${errorMsg} Enter landmark or street address manually.`;
@@ -194,7 +310,10 @@ async function detectLocation(targetStatusEl, options = {}) {
 function updateGpsBanner() {
   const banner = document.getElementById('gps-banner');
   const badge = document.getElementById('gps-state-badge');
-  if (state.coords.source === 'gps' && state.coords.lat !== null && state.coords.lng !== null) {
+  if (state.coords.source === 'gps' && !isCoordsFresh()) {
+    state.coords = { lat: null, lng: null, source: 'error', error: 'Previous GPS fix expired (>120s); acquiring fresh fix', updatedAt: 0 };
+  }
+  if (isCoordsFresh()) {
     if (badge) {
       badge.className = 'mic-pill mic-listening';
       badge.textContent = 'GPS Locked';
@@ -296,19 +415,71 @@ function switchView(viewId) {
   if (viewId === 'admin') loadAdminView();
 }
 
+async function verifyBackendMessagingIfConnected() {
+  const isApk = window.location.hostname === 'appassets.androidplatform.net';
+  const hasRemote = Boolean((localStorage.getItem('protecther_server_url') || '').trim());
+  if (isApk && !hasRemote) return;
+  try {
+    const verified = await api('/api/system/messaging-status?verify=1');
+    state.messagingStatus = { ...state.messagingStatus, ...verified };
+    state.backendOffline = false;
+    syncSafetyStatusUi();
+  } catch (err) {
+    if (err.message?.includes('Backend server offline')) {
+      state.backendOffline = true;
+      state.messagingStatus = {
+        backendConnected: false,
+        emailConfigured: false,
+        emailState: 'BACKEND_OFFLINE',
+        emailReason: err.message
+      };
+      syncSafetyStatusUi();
+    }
+  }
+}
+
 async function refreshSession() {
-  const data = await api('/api/auth/me');
+  let data = null;
+  try {
+    data = await api('/api/auth/me');
+    state.backendOffline = false;
+  } catch (err) {
+    if (err.message?.includes('Backend server offline')) {
+      state.backendOffline = true;
+      state.messagingStatus = {
+        backendConnected: false,
+        emailConfigured: false,
+        emailState: 'BACKEND_OFFLINE',
+        emailReason: `Backend Offline (${err.message})`
+      };
+      syncSafetyStatusUi();
+      showToast('Backend server offline — running with cached/native protections.', 'error');
+      return;
+    }
+    throw err;
+  }
   state.user = data.user;
   state.stats = data.stats;
   state.messagingStatus = data.messagingStatus || state.messagingStatus;
   state.activeSosId = data.stats.activeSos?.id || null;
   state.activeSosLevel = data.stats.activeSos?.emergency_level || 0;
+  if (state.user?.role === 'user') {
+    try {
+      const cRes = await api('/api/contacts');
+      state.contacts = cRes.contacts || [];
+    } catch {
+      // keep previous contacts cache
+    }
+  }
+  syncNativeBridgeContext(data.stats.activeSos || null);
   document.getElementById('user-pill').textContent = `👤 ${state.user.full_name} (${state.user.role})`;
+  verifyBackendMessagingIfConnected();
 }
 
 async function loadDashboard() {
   await refreshSession();
-  if (window.isSecureContext && state.coords.source !== 'gps') {
+  if (!state.user) return;
+  if (window.isSecureContext && !isCoordsFresh()) {
     detectLocation();
   }
   document.getElementById('dash-name').textContent = state.user.full_name;
@@ -319,6 +490,7 @@ async function loadDashboard() {
   const dashTitle = document.getElementById('dash-active-sos-title');
   const dashMeta = document.getElementById('dash-active-sos-meta');
   const dashCall112 = document.getElementById('dash-call-112-btn');
+  const dashEscalateBtn = document.getElementById('dash-escalate-sos-btn');
 
   if (state.stats.activeSos) {
     const a = state.stats.activeSos;
@@ -333,6 +505,7 @@ async function loadDashboard() {
           : `🚨 LEVEL 1 — NORMAL EMERGENCY ACTIVE (#${a.id})`;
       dashMeta.textContent = `Trigger: ${a.voice_command || a.trigger_phrase || a.trigger_type} • ${a.notification_status || 'Pending'}`;
       dashCall112?.classList.toggle('hidden', lvl !== 2);
+      dashEscalateBtn?.classList.toggle('hidden', lvl !== 1);
     }
   } else {
     sosEl.textContent = 'Inactive';
@@ -340,6 +513,60 @@ async function loadDashboard() {
     dashBanner?.classList.add('hidden');
   }
   syncSafetyStatusUi();
+}
+
+function renderCustomVoiceCommandsPanel() {
+  const cmds = getConfiguredCommands();
+  const l1El = document.getElementById('cmd-level1-input');
+  const l2El = document.getElementById('cmd-level2-input');
+  const badgeEl = document.getElementById('cmd-active-badge');
+  if (!l1El || !l2El) return;
+  l1El.value = cmds.level1Command;
+  l2El.value = cmds.level2Command;
+  if (badgeEl) {
+    const isCustom = cmds.level1Command !== DEFAULT_LEVEL1_CMD || cmds.level2Command !== DEFAULT_LEVEL2_CMD;
+    badgeEl.textContent = isCustom ? 'Custom Active' : 'Default Commands';
+  }
+  updateCustomVoiceValidationUi();
+}
+
+function updateCustomVoiceValidationUi() {
+  const l1El = document.getElementById('cmd-level1-input');
+  const l2El = document.getElementById('cmd-level2-input');
+  const valBox = document.getElementById('cmd-validation-box');
+  const ackWrap = document.getElementById('cmd-singleword-ack-wrap');
+  const testBadge = document.getElementById('cmd-test-badge');
+  if (!l1El || !l2El) return null;
+
+  const v = validateVoiceCommandsClient(l1El.value, l2El.value);
+  if (valBox) {
+    const msgs = [...v.errors.map((e) => `❌ ${e}`), ...v.warnings.map((w) => `⚠️ ${w}`)];
+    if (msgs.length) {
+      valBox.innerHTML = msgs.map((m) => `<div>${escapeHtml(m)}</div>`).join('');
+      valBox.style.borderColor = v.errors.length ? '#fca5a5' : '#fcd34d';
+      valBox.style.background = v.errors.length ? '#fef2f2' : '#fffbeb';
+      valBox.style.color = v.errors.length ? '#991b1b' : '#92400e';
+      valBox.classList.remove('hidden');
+    } else {
+      valBox.classList.add('hidden');
+    }
+  }
+  if (ackWrap) {
+    ackWrap.classList.toggle('hidden', !v.singleWordDetected);
+  }
+  if (testBadge && !state.cmdTest.active) {
+    const saved = getConfiguredCommands();
+    const l1Ok = v.level1 === saved.level1Command || state.cmdTest.testedL1For === v.level1;
+    const l2Ok = v.level2 === saved.level2Command || state.cmdTest.testedL2For === v.level2;
+    if (l1Ok && l2Ok) {
+      testBadge.className = 'status-badge badge-green';
+      testBadge.textContent = 'Verified';
+    } else {
+      testBadge.className = 'status-badge badge-amber';
+      testBadge.textContent = 'Test Required';
+    }
+  }
+  return v;
 }
 
 function renderProfile() {
@@ -358,7 +585,8 @@ function renderProfile() {
   document.getElementById('prof-email-input').value = u.email || '';
   document.getElementById('prof-phone-input').value = u.phone || '';
   document.getElementById('prof-address-input').value = u.address || '';
-  document.getElementById('prof-keywords-input').value = u.voice_keywords || 'help me,save me,sos,bachao';
+  document.getElementById('prof-keywords-input').value = u.voice_keywords || 'save me,sos,bachao';
+  renderCustomVoiceCommandsPanel();
 
   const apkCard = document.getElementById('apk-server-card');
   const apkInput = document.getElementById('apk-server-url-input');
@@ -370,6 +598,8 @@ function renderProfile() {
 
 async function loadContacts() {
   const { contacts } = await api('/api/contacts');
+  state.contacts = contacts || [];
+  syncNativeBridgeContext();
   const container = document.getElementById('contacts-list');
   if (!contacts.length) {
     container.innerHTML = '<p style="color: var(--muted);">No emergency contacts added yet.</p>';
@@ -527,42 +757,59 @@ async function loadLegalCenter() {
 }
 
 // --- SOS & Hands-Free Voice Recognition (No Audio Recording Sent) ---
-function classifyVoiceCommandClient(transcript = '', customKeywords = '') {
-  const normalized = String(transcript || '')
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+function classifyVoiceCommandClient(transcript = '', configInput = '') {
+  const normalized = normalizeVoicePhraseClient(transcript);
   if (!normalized) return { matched: false, level: null, emergencyType: '', command: '' };
 
-  // Level 2 ("HELP ME POLICE") must always be checked before Level 1 ("HELP ME")
-  if (/(^|\s)help me police(\s|$)/.test(normalized)) {
+  const cfg = typeof configInput === 'string'
+    ? { level1Command: DEFAULT_LEVEL1_CMD, level2Command: DEFAULT_LEVEL2_CMD, customKeywords: configInput }
+    : (configInput || getConfiguredCommands());
+
+  const l1 = normalizeVoicePhraseClient(cfg.level1Command) || DEFAULT_LEVEL1_CMD;
+  const l2 = normalizeVoicePhraseClient(cfg.level2Command) || DEFAULT_LEVEL2_CMD;
+
+  const hasPhrase = (phrase) => {
+    const clean = normalizeVoicePhraseClient(phrase);
+    if (!clean) return false;
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|\\s)${escaped}(\\s|$)`).test(normalized);
+  };
+
+  // Level 2 must always be checked before Level 1 (configured L2 + default L2 safety net)
+  if (hasPhrase(l2) || (l2 !== DEFAULT_LEVEL2_CMD && hasPhrase(DEFAULT_LEVEL2_CMD))) {
     return {
       matched: true,
       level: 2,
       emergencyType: 'High-Risk Emergency',
-      command: 'HELP ME POLICE'
+      command: hasPhrase(l2) ? l2 : DEFAULT_LEVEL2_CMD
     };
   }
 
-  const phrases = new Set(['help me']);
-  for (const raw of String(customKeywords || '').split(',')) {
-    const clean = raw
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (clean && clean !== 'help me police') phrases.add(clean);
+  if (hasPhrase(l1)) {
+    return {
+      matched: true,
+      level: 1,
+      emergencyType: 'Normal Emergency',
+      command: l1
+    };
   }
 
-  for (const phrase of phrases) {
-    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(^|\\s)${escaped}(\\s|$)`).test(normalized)) {
+  const extras = new Set();
+  for (const raw of String(cfg.customKeywords || '').split(',')) {
+    const clean = normalizeVoicePhraseClient(raw);
+    if (clean && clean !== l2 && clean !== DEFAULT_LEVEL2_CMD) {
+      if (l1 !== DEFAULT_LEVEL1_CMD && clean === DEFAULT_LEVEL1_CMD) continue;
+      extras.add(clean);
+    }
+  }
+
+  for (const phrase of extras) {
+    if (hasPhrase(phrase)) {
       return {
         matched: true,
         level: 1,
         emergencyType: 'Normal Emergency',
-        command: phrase.toUpperCase()
+        command: phrase
       };
     }
   }
@@ -583,10 +830,21 @@ function formatSmsTextClient({ userName, level, mapLink, coordsText, timestamp }
 
 function getEmailReadinessLabel() {
   if (state.lastEmailStatus) return state.lastEmailStatus;
+  if (state.backendOffline) {
+    return state.messagingStatus?.emailReason || 'Backend Offline (Server unreachable)';
+  }
   const ms = state.messagingStatus;
-  if (!ms) return 'Checking...';
-  if (ms.emailConfigured) return `Ready (${ms.emailProvider})`;
-  return ms.emailReason || 'Not Configured (Set Gmail credentials in backend .env)';
+  if (!ms) return 'Checking backend & SMTP...';
+  if (ms.backendConnected === false || ms.emailState === 'BACKEND_OFFLINE') {
+    return ms.emailReason || 'Backend Offline (Connect Server URL for Gmail)';
+  }
+  if (!ms.emailConfigured || ms.emailState === 'SMTP_CONFIG_ERROR' || ms.smtpVerified === false) {
+    return ms.emailReason || 'SMTP Configuration Error (Check Gmail .env credentials)';
+  }
+  if (ms.smtpVerified === true) {
+    return `Backend Connected — Gmail SMTP Verified (${ms.emailProvider})`;
+  }
+  return `Backend Connected (${ms.emailProvider} configured)`;
 }
 
 function getSmsReadinessLabel() {
@@ -594,8 +852,10 @@ function getSmsReadinessLabel() {
   if (window.ProtectHerDispatch?.getSmsDiagnosticsJson) {
     try {
       const diag = JSON.parse(window.ProtectHerDispatch.getSmsDiagnosticsJson() || '{}');
-      if (!diag.hasSmsPermission) return 'Permission Needed (Grant SEND_SMS)';
-      if (!diag.simReady) return `Unavailable (${diag.simState || 'No active SIM'})`;
+      if (diag.statusText) return diag.statusText;
+      if (!diag.hasSmsPermission) return 'SMS Dispatch Failed: Permission Needed (Grant SEND_SMS)';
+      if (diag.hasTelephony === false || diag.airplaneMode) return 'Outgoing SMS Service Unavailable';
+      if (!diag.simReady) return `SIM Not Ready (${diag.simState || 'Absent'})`;
       return `Ready (Android SIM${diag.operatorName ? ` — ${diag.operatorName}` : ''})`;
     } catch {
       // fall through
@@ -604,11 +864,13 @@ function getSmsReadinessLabel() {
   if (window.ProtectHerDispatch?.hasSmsPermission) {
     return window.ProtectHerDispatch.hasSmsPermission()
       ? 'Ready (Android Device SIM)'
-      : 'Permission Needed (Grant SEND_SMS)';
+      : 'SMS Dispatch Failed: Permission Needed (Grant SEND_SMS)';
   }
   const ms = state.messagingStatus;
-  if (!ms) return 'Checking...';
-  return ms.smsConfigured ? `Ready (${ms.smsProvider})` : (ms.smsReason || 'Not Configured (Set Fast2SMS / Twilio in .env)');
+  if (!ms) return 'Checking SMS status...';
+  return ms.smsConfigured
+    ? `Ready (${ms.smsProvider})`
+    : (ms.smsReason || 'Outgoing SMS Service Unavailable (Set Twilio / Fast2SMS or use Android SIM)');
 }
 
 function syncSafetyStatusUi() {
@@ -646,12 +908,12 @@ function syncSafetyStatusUi() {
     dashSosState.style.color = hasActiveSos ? '#dc2626' : 'var(--emerald)';
   }
   if (dashGps) {
-    if (state.coords.source === 'gps' && state.coords.lat !== null) {
-      dashGps.innerHTML = `${state.coords.lat}, ${state.coords.lng} (<a href="https://www.google.com/maps?q=${state.coords.lat},${state.coords.lng}" target="_blank" style="color: var(--indigo); text-decoration: underline;">Map</a>)`;
-    } else if (state.coords.source === 'error') {
-      dashGps.textContent = state.coords.error || 'Unavailable';
+    if (isCoordsFresh()) {
+      dashGps.innerHTML = `GPS Locked: ${state.coords.lat}, ${state.coords.lng} (<a href="https://www.google.com/maps?q=${state.coords.lat},${state.coords.lng}" target="_blank" style="color: var(--indigo); text-decoration: underline;">Map</a>)`;
+    } else if (state.coords.source === 'error' || (state.coords.source === 'gps' && !isCoordsFresh())) {
+      dashGps.textContent = state.coords.error || 'GPS Unavailable (No fresh fix)';
     } else {
-      dashGps.textContent = 'Acquiring...';
+      dashGps.textContent = 'Acquiring fresh GPS...';
     }
   }
   const emailLabel = getEmailReadinessLabel();
@@ -693,19 +955,36 @@ function syncSafetyStatusUi() {
   }
   if (sosEmailEl) {
     sosEmailEl.textContent = emailLabel;
-    sosEmailEl.style.color = /^(Email Sent|Ready)/i.test(emailLabel)
+    sosEmailEl.style.color = /^(Email Sent|Backend Connected)/i.test(emailLabel)
       ? '#6ee7b7'
-      : /Failed/i.test(emailLabel)
+      : /Failed|Error|Offline/i.test(emailLabel)
         ? '#fca5a5'
         : '#fde047';
   }
   if (sosSmsEl) {
     sosSmsEl.textContent = smsLabel;
-    sosSmsEl.style.color = /^(Delivery confirmed|Sent to carrier|SMS Sent|Ready)/i.test(smsLabel)
+    sosSmsEl.style.color = /^(SMS Sent|Ready)/i.test(smsLabel)
       ? '#6ee7b7'
-      : /Failed|Unavailable|Permission Needed/i.test(smsLabel)
+      : /Failed|Unavailable|SIM Not Ready|Permission Needed/i.test(smsLabel)
         ? '#fca5a5'
         : '#fde047';
+  }
+  const cmds = getConfiguredCommands();
+  const dashCmdsEl = document.getElementById('dash-active-commands');
+  if (dashCmdsEl) {
+    dashCmdsEl.innerHTML = `Active commands: <code>"${escapeHtml(cmds.level1Command)}"</code> (Level 1) • <code>"${escapeHtml(cmds.level2Command)}"</code> (Level 2)`;
+  }
+  const sosCmdsEl = document.getElementById('sos-voice-cmds-display');
+  if (sosCmdsEl) {
+    sosCmdsEl.innerHTML = `<code>"${escapeHtml(cmds.level1Command)}"</code> (L1) • <code>"${escapeHtml(cmds.level2Command)}"</code> (L2)<span id="voice-keywords-display" class="hidden"></span>`;
+  }
+  const escalateBtn = document.getElementById('escalate-sos-btn');
+  if (escalateBtn) {
+    escalateBtn.classList.toggle('hidden', !(hasActiveSos && state.activeSosLevel === 1));
+  }
+  const dashEscalateBtn = document.getElementById('dash-escalate-sos-btn');
+  if (dashEscalateBtn) {
+    dashEscalateBtn.classList.toggle('hidden', !(hasActiveSos && state.activeSosLevel === 1));
   }
 }
 
@@ -779,36 +1058,37 @@ function scheduleVoiceTrigger(classified, isFinal = false) {
     return;
   }
   if (level === 2 && now - state.lastTriggeredAt[2] < 15000) {
-    setTranscriptNotice('Duplicate "HELP ME POLICE" ignored (Level 2 alert already triggered).');
+    setTranscriptNotice(`Duplicate "${classified.command}" ignored (Level 2 alert already triggered).`);
     return;
   }
 
-  // Level 2 ("HELP ME POLICE") fires immediately and cancels any Level 1 disambiguation hold!
+  // Level 2 fires immediately and cancels any Level 1 disambiguation hold!
   if (level === 2) {
     if (state.pendingVoiceTrigger) {
       clearTimeout(state.pendingVoiceTrigger.timerId);
       state.pendingVoiceTrigger = null;
       document.getElementById('voice-cancel-wrap')?.classList.add('hidden');
     }
-    setEmergencyTelemetry('HELP ME POLICE', 2);
+    setEmergencyTelemetry(classified.command, 2);
     state.lastTriggeredAt[2] = now;
-    triggerSos('voice', 'HELP ME POLICE', 2);
+    triggerSos('voice', classified.command, 2);
     return;
   }
 
-  // Level 1 ("HELP ME"): hold briefly (1000ms) so if the user is mid-phrase saying "HELP ME POLICE",
-  // "police" cancels Level 1 and fires only Level 2.
+  // Level 1: hold briefly (1000ms) so if the user is mid-phrase saying Level 2,
+  // Level 2 cancels Level 1 and fires cleanly.
   if (state.pendingVoiceTrigger) {
     return;
   }
 
+  const cfg = getConfiguredCommands();
   const holdMs = isFinal ? 750 : 1100;
   const wrap = document.getElementById('voice-cancel-wrap');
   const countdownEl = document.getElementById('voice-countdown-text');
   wrap?.classList.remove('hidden');
   setEmergencyTelemetry(classified.command, 1);
   if (countdownEl) {
-    countdownEl.textContent = `🚨 "${classified.command}" recognized (Level 1). Triggering immediately unless "HELP ME POLICE" or Cancel...`;
+    countdownEl.textContent = `🚨 "${classified.command}" recognized (Level 1). Triggering immediately unless "${cfg.level2Command}" or Cancel...`;
   }
 
   const timerId = setTimeout(() => {
@@ -825,7 +1105,7 @@ async function triggerSos(triggerType = 'manual', triggerPhrase = '', emergencyL
   if (sosBtn) sosBtn.disabled = true;
 
   try {
-    const gpsWaitMs = state.coords.source === 'gps' ? 900 : 2500;
+    const gpsWaitMs = isCoordsFresh() ? 900 : 2500;
     await Promise.race([detectLocation(), new Promise((resolve) => setTimeout(resolve, gpsWaitMs))]);
 
     const typedDesc = document.getElementById('sos-desc')?.value?.trim() || '';
@@ -837,7 +1117,7 @@ async function triggerSos(triggerType = 'manual', triggerPhrase = '', emergencyL
 
     const form = new FormData();
     form.append('description', autoDesc);
-    if (state.coords.lat !== null && state.coords.lng !== null) {
+    if (isCoordsFresh()) {
       form.append('latitude', String(state.coords.lat));
       form.append('longitude', String(state.coords.lng));
     }
@@ -851,18 +1131,23 @@ async function triggerSos(triggerType = 'manual', triggerPhrase = '', emergencyL
       form.append('evidence', evidenceInput.files[0]);
     }
 
-    const { alert, notifications, emailSummary, smsSummary, smsText } = await api('/api/sos', {
+    const { alert, notifications, emailSummary, smsSummary, smsText, escalated } = await api('/api/sos', {
       method: 'POST',
       body: form
     });
     state.activeSosId = alert.id;
     state.activeSosLevel = alert.emergency_level || emergencyLevel;
+    syncNativeBridgeContext(alert);
     state.lastEmailStatus = emailSummary?.sent > 0
       ? `Email Sent (${emailSummary.sent}/${emailSummary.attempted} via ${emailSummary.provider || 'Gmail'})`
-      : (emailSummary?.status || 'Email Not Sent');
+      : emailSummary?.state === 'BACKEND_OFFLINE'
+        ? (emailSummary.status || 'Backend Offline (Connect Server URL for Gmail)')
+        : emailSummary?.state === 'SMTP_CONFIG_ERROR'
+          ? (emailSummary.status || 'SMTP Configuration Error')
+          : `Email Failed: ${emailSummary?.status || 'Unable to send email'}`;
     state.lastSmsStatus = smsSummary?.sent > 0
-      ? `Sent to carrier (${smsSummary.sent}/${smsSummary.attempted} via ${smsSummary.provider || 'SMS'})`
-      : (smsSummary?.status || 'SMS Not Sent');
+      ? `SMS Sent (${smsSummary.sent}/${smsSummary.attempted} via ${smsSummary.provider || 'SMS'})`
+      : (smsSummary?.status || 'Outgoing SMS Service Unavailable');
     setEmergencyTelemetry(alert.voice_command || triggerPhrase || 'Manual SOS', state.activeSosLevel);
 
     // Native Android SIM SMS dispatch (real SmsManager, NO audio attachments)
@@ -886,21 +1171,21 @@ async function triggerSos(triggerType = 'manual', triggerPhrase = '', emergencyL
       state.nativeSmsTracker = { total: phones.length, sentOk: 0, deliveredOk: 0, failed: 0, lastError: '' };
       const dispatchRaw = window.ProtectHerDispatch.sendAutoSos(JSON.stringify({ phones, body: bodyToSend }));
       const dispatchInfo = JSON.parse(dispatchRaw || '{}');
-      if (!dispatchInfo.smsPermissionGranted) {
-        state.lastSmsStatus = 'Failed: Android SEND_SMS permission not granted';
-      } else if (dispatchInfo.simReady === false) {
-        state.lastSmsStatus = `Failed: ${dispatchInfo.failReason || 'No active SIM card on device'}`;
-      } else if (dispatchInfo.smsQueued > 0) {
-        state.lastSmsStatus = `Queued for carrier (${dispatchInfo.smsQueued} recipient(s))`;
+      if (dispatchInfo.smsQueued > 0) {
+        state.lastSmsStatus = `Queued (Awaiting carrier confirmation for ${dispatchInfo.smsQueued} recipient(s))`;
       } else {
-        state.lastSmsStatus = `Failed: ${dispatchInfo.failReason || 'No valid contact phone numbers'}`;
+        state.lastSmsStatus = dispatchInfo.failReason || 'SMS Dispatch Failed: No valid contact phone numbers';
       }
     }
 
     if (emailSummary?.sent > 0 || smsSummary?.sent > 0) {
-      showToast(`🚨 Level ${state.activeSosLevel} SOS #${alert.id} active.`);
+      showToast(escalated
+        ? `🚨 SOS #${alert.id} ESCALATED to Level 2 (Police Priority).`
+        : `🚨 Level ${state.activeSosLevel} SOS #${alert.id} active.`);
     } else {
-      showToast(`🚨 Level ${state.activeSosLevel} SOS #${alert.id} active. Check Notifications status.`);
+      showToast(escalated
+        ? `🚨 SOS #${alert.id} ESCALATED to Level 2. Check Notifications status.`
+        : `🚨 Level ${state.activeSosLevel} SOS #${alert.id} active. Check Notifications status.`);
     }
 
     startContinuousTracking(alert.id);
@@ -913,7 +1198,8 @@ async function triggerSos(triggerType = 'manual', triggerPhrase = '', emergencyL
     }
   } catch (err) {
     if (err.message?.includes('Backend server offline')) {
-      state.lastEmailStatus = err.message;
+      state.backendOffline = true;
+      state.lastEmailStatus = `Backend Offline (${err.message})`;
       syncSafetyStatusUi();
     }
     showToast(err.message, 'error');
@@ -937,7 +1223,61 @@ function startContinuousTracking(sosId) {
   }, 15000);
 }
 
-async function toggleVoiceGuard() {
+function hasVoiceGuardConsent() {
+  if (window.ProtectHerVoice?.hasConsentAccepted) {
+    return Boolean(window.ProtectHerVoice.hasConsentAccepted());
+  }
+  return localStorage.getItem('protecther_voice_consent') === '1';
+}
+
+function showVoiceConsentModal() {
+  const modal = document.getElementById('voice-consent-modal');
+  const checkbox = document.getElementById('voice-consent-checkbox');
+  if (!modal) return false;
+  if (checkbox) checkbox.checked = false;
+  modal.classList.remove('hidden');
+  return true;
+}
+
+function handleRecognizedSpeechText(rawText, isFinal = false) {
+  const spoken = String(rawText || '').trim();
+  if (!spoken) return;
+
+  if (state.cmdTest.active) {
+    handleVoiceCommandTestSpeech(spoken);
+    return;
+  }
+
+  const now = Date.now();
+  const cfg = getConfiguredCommands();
+  state.lastSpokenText = spoken;
+  setTranscriptNotice(`Heard: "${spoken}"`);
+
+  // On Android APK background service, VoiceGuardService natively handles SOS classification
+  // and dispatch via SosDispatcher (and notifies WebView via onNativeSosStateUpdated) so
+  // emergencies trigger identically whether WebView is open, backgrounded, or screen-locked.
+  if (state.voiceGuardMode === 'android-bg' && window.ProtectHerVoice) {
+    return;
+  }
+
+  let classified = classifyVoiceCommandClient(spoken, cfg);
+  if ((!classified.matched || classified.level === 1) && state.recentSpeech.text && now - state.recentSpeech.at < 4000) {
+    const combined = classifyVoiceCommandClient(`${state.recentSpeech.text} ${spoken}`, cfg);
+    if (combined.matched && combined.level === 2) {
+      classified = combined;
+    }
+  }
+  state.recentSpeech = { text: spoken, at: now };
+
+  if (classified.matched) {
+    if (classified.level === 2) {
+      state.recentSpeech = { text: '', at: 0 };
+    }
+    scheduleVoiceTrigger(classified, isFinal);
+  }
+}
+
+async function toggleVoiceGuard(bypassConsentCheck = false) {
   if (state.voiceGuardActive) {
     state.voiceGuardActive = false;
     state.voiceGuardMode = 'off';
@@ -954,6 +1294,10 @@ async function toggleVoiceGuard() {
     return;
   }
 
+  if (!bypassConsentCheck && !hasVoiceGuardConsent() && showVoiceConsentModal()) {
+    return;
+  }
+
   if (!window.isSecureContext) {
     const httpsUrl = `https://${window.location.hostname}:3443/dashboard.html`;
     const msg = `Microphone & GPS require HTTPS or localhost (${httpsUrl}).`;
@@ -963,31 +1307,9 @@ async function toggleVoiceGuard() {
     return;
   }
 
-  const handleRecognizedText = (rawText, isFinal = false) => {
-    const spoken = String(rawText || '').trim();
-    if (!spoken) return;
-    const now = Date.now();
-    const activeKeywords = state.user?.voice_keywords || 'help me,save me,sos,bachao';
-    state.lastSpokenText = spoken;
-    setTranscriptNotice(`Heard: "${spoken}"`);
-
-    let classified = classifyVoiceCommandClient(spoken, activeKeywords);
-    // Allow "help me" followed immediately by "police" (within 4s) to escalate to Level 2
-    if ((!classified.matched || classified.level === 1) && state.recentSpeech.text && now - state.recentSpeech.at < 4000) {
-      const combined = classifyVoiceCommandClient(`${state.recentSpeech.text} ${spoken}`, activeKeywords);
-      if (combined.matched && combined.level === 2) {
-        classified = combined;
-      }
-    }
-    state.recentSpeech = { text: spoken, at: now };
-
-    if (classified.matched) {
-      if (classified.level === 2) {
-        state.recentSpeech = { text: '', at: 0 };
-      }
-      scheduleVoiceTrigger(classified, isFinal);
-    }
-  };
+  syncNativeBridgeContext();
+  const cmds = getConfiguredCommands();
+  const handleRecognizedText = (rawText, isFinal = false) => handleRecognizedSpeechText(rawText, isFinal);
 
   // Prefer native Android VoiceBridge (VoiceGuardService) whenever running inside Android APK
   if (window.ProtectHerVoice) {
@@ -1024,7 +1346,7 @@ async function toggleVoiceGuard() {
 
     window.onNativeSpeechResult = (txt, isFin) => handleRecognizedText(txt, Boolean(isFin));
     window.onNativeSpeechError = (err) => {
-      if (err === 'microphone_permission_required' || err === 'speech_error_9_insufficient_permissions') {
+      if (err === 'microphone_permission_required' || err === 'speech_error_9_insufficient_permissions' || String(err).includes('INSUFFICIENT_PERMISSIONS')) {
         state.voiceGuardActive = false;
         state.voiceGuardMode = 'off';
         setMicIndicator('error', 'MIC DENIED');
@@ -1041,28 +1363,23 @@ async function toggleVoiceGuard() {
         showToast('Speech recognition service unavailable on device.', 'error');
         return;
       }
-      if (err === 'foreground_service_denied') {
+      if (String(err).includes('foreground') || err === 'foreground_service_denied') {
         state.voiceGuardActive = false;
         state.voiceGuardMode = 'off';
         setMicIndicator('error', 'SERVICE BLOCKED');
-        setTranscriptNotice('Android blocked foreground microphone service (foreground_service_denied). Ensure app is in foreground and RECORD_AUDIO is allowed.');
+        setTranscriptNotice(`Android blocked foreground microphone service (${err}). Ensure app is in foreground and RECORD_AUDIO is allowed.`);
         showToast('Android blocked microphone foreground service.', 'error');
         return;
       }
-      if (err === 'network_recognition_unavailable') {
-        setMicIndicator('listening', 'LISTENING (RETRYING)');
-        setTranscriptNotice('Android speech recognizer network temporary issue — retrying automatically.');
-        return;
-      }
-      setMicIndicator('error', 'MIC ERROR');
+      setMicIndicator('error', 'MIC NOTICE');
       setTranscriptNotice(`Android Voice Guard notice: ${err}`);
     };
     window.onNativeVoiceStateChanged = (running) => {
       state.voiceGuardActive = Boolean(running);
       state.voiceGuardMode = running ? 'android-bg' : 'off';
       setMicIndicator(running ? 'listening' : 'off', running ? 'LISTENING (ANDROID BG)' : 'MIC OFF');
-      if (running) {
-        setTranscriptNotice('Android Foreground Voice Guard active — listening for "HELP ME" (Level 1) or "HELP ME POLICE" (Level 2). SOS is INACTIVE.');
+      if (running && !state.cmdTest.active) {
+        setTranscriptNotice(`Android Foreground Voice Guard active — listening for "${cmds.level1Command}" (L1) or "${cmds.level2Command}" (L2). SOS is INACTIVE.`);
       }
     };
 
@@ -1070,7 +1387,7 @@ async function toggleVoiceGuard() {
     state.voiceGuardActive = true;
     state.voiceGuardMode = 'android-bg';
     setMicIndicator('listening', 'LISTENING (ANDROID BG)');
-    setTranscriptNotice('Android Foreground Voice Guard active — listening for "HELP ME" (Level 1) or "HELP ME POLICE" (Level 2). SOS is INACTIVE.');
+    setTranscriptNotice(`Android Foreground Voice Guard active — listening for "${cmds.level1Command}" (L1) or "${cmds.level2Command}" (L2). SOS is INACTIVE.`);
     return;
   }
 
@@ -1145,11 +1462,287 @@ async function toggleVoiceGuard() {
     state.voiceGuardActive = true;
     state.voiceGuardMode = 'web';
     setMicIndicator('listening', 'LISTENING');
-    setTranscriptNotice('Voice Guard active — listening for "HELP ME" (Level 1) or "HELP ME POLICE" (Level 2). SOS is INACTIVE.');
+    setTranscriptNotice(`Voice Guard active — listening for "${cmds.level1Command}" (L1) or "${cmds.level2Command}" (L2). SOS is INACTIVE.`);
   } catch (err) {
     setMicIndicator('error', 'MIC ERROR');
     setTranscriptNotice(`Unable to start speech recognition: ${err.message}`);
     showToast('Could not start voice recognition.', 'error');
+  }
+}
+
+function handleVoiceCommandTestSpeech(spoken) {
+  const statusEl = document.getElementById('cmd-test-status');
+  const badgeEl = document.getElementById('cmd-test-badge');
+  const l1Val = normalizeVoicePhraseClient(document.getElementById('cmd-level1-input')?.value || '');
+  const l2Val = normalizeVoicePhraseClient(document.getElementById('cmd-level2-input')?.value || '');
+  const result = classifyVoiceCommandClient(spoken, {
+    level1Command: l1Val || DEFAULT_LEVEL1_CMD,
+    level2Command: l2Val || DEFAULT_LEVEL2_CMD,
+    customKeywords: ''
+  });
+  const target = state.cmdTest.targetLevel;
+
+  if (result.matched && result.level === target) {
+    if (target === 1) state.cmdTest.testedL1For = l1Val;
+    if (target === 2) state.cmdTest.testedL2For = l2Val;
+    if (statusEl) {
+      statusEl.textContent = `✅ Heard "${spoken}" → Matched Level ${target} ("${result.command}"). Safe test only — no SOS created.`;
+      statusEl.style.color = '#065f46';
+    }
+    if (badgeEl) {
+      badgeEl.className = 'status-badge badge-green';
+      badgeEl.textContent = `L${target} Verified`;
+    }
+    showToast(`Level ${target} command recognized cleanly!`);
+    stopVoiceCommandTest(true);
+    updateCustomVoiceValidationUi();
+    return;
+  }
+
+  if (statusEl) {
+    statusEl.textContent = result.matched
+      ? `Heard "${spoken}" (matched Level ${result.level} "${result.command}", waiting for Level ${target} "${target === 2 ? l2Val : l1Val}")...`
+      : `Heard "${spoken}" — speak "${target === 2 ? l2Val : l1Val}" clearly...`;
+    statusEl.style.color = '#92400e';
+  }
+}
+
+async function startVoiceCommandTest(targetLevel) {
+  const l1El = document.getElementById('cmd-level1-input');
+  const l2El = document.getElementById('cmd-level2-input');
+  const v = validateVoiceCommandsClient(l1El?.value, l2El?.value);
+  updateCustomVoiceValidationUi();
+  if (!v.valid) {
+    showToast(v.errors[0], 'error');
+    return;
+  }
+
+  state.cmdTest.active = true;
+  state.cmdTest.targetLevel = targetLevel;
+  const targetPhrase = targetLevel === 2 ? v.level2 : v.level1;
+  const statusEl = document.getElementById('cmd-test-status');
+  const badgeEl = document.getElementById('cmd-test-badge');
+  const stopBtn = document.getElementById('stop-cmd-test-btn');
+  if (stopBtn) stopBtn.classList.remove('hidden');
+  if (badgeEl) {
+    badgeEl.className = 'status-badge badge-purple';
+    badgeEl.textContent = `Testing L${targetLevel}`;
+  }
+  if (statusEl) {
+    statusEl.textContent = `🎙️ Listening in Safe Test Mode... Speak "${targetPhrase}" now.`;
+    statusEl.style.color = '#4338ca';
+  }
+
+  if (window.ProtectHerVoice) {
+    if (!window.ProtectHerVoice.hasMicPermission?.()) {
+      window.ProtectHerVoice.requestMicPermission?.();
+      stopVoiceCommandTest(true);
+      if (statusEl) statusEl.textContent = 'Allow Android Microphone permission, then tap Test again.';
+      return;
+    }
+    window.onNativeSpeechResult = (txt, isFin) => handleRecognizedSpeechText(txt, Boolean(isFin));
+    window.ProtectHerVoice.startTestMode?.();
+    return;
+  }
+
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    stopVoiceCommandTest(true);
+    if (statusEl) {
+      statusEl.textContent = 'Browser SpeechRecognition unavailable here; command validation still active.';
+      statusEl.style.color = '#92400e';
+    }
+    return;
+  }
+  try {
+    state.cmdTest.webRec?.stop?.();
+  } catch {
+    // ignore
+  }
+  const rec = new SpeechRecognition();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = 'en-IN';
+  rec.onresult = (event) => {
+    const parts = [];
+    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+      parts.push(event.results[i][0].transcript.trim());
+    }
+    const text = parts.filter(Boolean).join(' ');
+    if (text && state.cmdTest.active) handleVoiceCommandTestSpeech(text);
+  };
+  rec.onerror = (err) => {
+    if (statusEl && state.cmdTest.active) {
+      statusEl.textContent = `Microphone test error: ${err.error}. Check mic permission.`;
+      statusEl.style.color = '#991b1b';
+    }
+    stopVoiceCommandTest(true);
+  };
+  rec.start();
+  state.cmdTest.webRec = rec;
+}
+
+function stopVoiceCommandTest(keepStatusText = false) {
+  state.cmdTest.active = false;
+  state.cmdTest.targetLevel = null;
+  document.getElementById('stop-cmd-test-btn')?.classList.add('hidden');
+  if (window.ProtectHerVoice?.stopTestMode) {
+    window.ProtectHerVoice.stopTestMode();
+  }
+  try {
+    state.cmdTest.webRec?.stop?.();
+  } catch {
+    // ignore
+  }
+  state.cmdTest.webRec = null;
+  if (!keepStatusText) {
+    const statusEl = document.getElementById('cmd-test-status');
+    if (statusEl) {
+      statusEl.textContent = 'Command test stopped.';
+      statusEl.style.color = 'var(--muted)';
+    }
+    updateCustomVoiceValidationUi();
+  }
+}
+
+async function saveCustomVoiceCommands() {
+  const l1El = document.getElementById('cmd-level1-input');
+  const l2El = document.getElementById('cmd-level2-input');
+  const ackEl = document.getElementById('cmd-singleword-ack');
+  const v = validateVoiceCommandsClient(l1El?.value, l2El?.value);
+  updateCustomVoiceValidationUi();
+
+  if (!v.valid) {
+    showToast(v.errors[0], 'error');
+    return;
+  }
+  if (v.singleWordDetected && !ackEl?.checked) {
+    showToast('Please confirm the single-word false-trigger warning checkbox first.', 'error');
+    return;
+  }
+
+  const saved = getConfiguredCommands();
+  const micSupported = window.ProtectHerVoice
+    ? Boolean(window.ProtectHerVoice.isAvailable?.())
+    : Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const needTestL1 = v.level1 !== saved.level1Command && state.cmdTest.testedL1For !== v.level1;
+  const needTestL2 = v.level2 !== saved.level2Command && state.cmdTest.testedL2For !== v.level2;
+  if (micSupported && (needTestL1 || needTestL2)) {
+    const which = needTestL1 ? 1 : 2;
+    showToast(`Test Level ${which} with your microphone before saving!`, 'error');
+    startVoiceCommandTest(which);
+    return;
+  }
+
+  const { user, validation } = await api('/api/voice-commands', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      level1_command: v.level1,
+      level2_command: v.level2,
+      acknowledge_single_word: Boolean(ackEl?.checked)
+    })
+  });
+  state.user = user;
+  state.cmdTest.testedL1For = '';
+  state.cmdTest.testedL2For = '';
+  syncNativeBridgeContext();
+  renderProfile();
+  syncSafetyStatusUi();
+  const warnings = validation?.warnings;
+  showToast(warnings?.length ? `Voice commands saved (${warnings[0]})` : 'Custom voice commands saved and synced!');
+}
+
+async function restoreDefaultVoiceCommands() {
+  stopVoiceCommandTest(true);
+  const { user } = await api('/api/voice-commands', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ restore_defaults: true })
+  });
+  state.user = user;
+  state.cmdTest.testedL1For = '';
+  state.cmdTest.testedL2For = '';
+  const ackEl = document.getElementById('cmd-singleword-ack');
+  if (ackEl) ackEl.checked = false;
+  syncNativeBridgeContext();
+  renderProfile();
+  syncSafetyStatusUi();
+  showToast('Restored default commands ("HELP ME" and "HELP ME POLICE").');
+}
+
+async function escalateActiveSosToLevel2() {
+  if (!state.activeSosId) return;
+  const cmds = getConfiguredCommands();
+  const data = await api(`/api/sos/${state.activeSosId}/escalate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      latitude: state.coords.lat,
+      longitude: state.coords.lng,
+      voice_command: cmds.level2Command
+    })
+  });
+  state.activeSosLevel = 2;
+  syncNativeBridgeContext(data.alert);
+  showToast(`🚨 SOS #${state.activeSosId} escalated to Level 2 (Police Priority)!`);
+  if (state.currentView === 'sos') await loadSosView();
+  else await loadDashboard();
+}
+
+async function pullNativePendingSync() {
+  if (!window.ProtectHerVoice?.getPendingSyncJson) return;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(window.ProtectHerVoice.getPendingSyncJson() || '{}');
+  } catch {
+    parsed = null;
+  }
+  const events = Array.isArray(parsed) ? parsed : (parsed?.events || []);
+  if (parsed?.emailStatus) state.lastEmailStatus = parsed.emailStatus;
+  if (parsed?.smsStatus) state.lastSmsStatus = parsed.smsStatus;
+  if (parsed?.activeSos?.id) {
+    state.activeSosId = parsed.activeSos.id;
+    state.activeSosLevel = Number(parsed.activeSos.emergency_level) || 1;
+  }
+  if (!Array.isArray(events) || !events.length) return;
+
+  const remoteBase = (localStorage.getItem('protecther_server_url') || '').trim();
+  const token = (localStorage.getItem('protecther_auth_token') || '').trim();
+  const isRemote = Boolean(remoteBase && token);
+
+  let syncedAny = false;
+  for (const ev of events) {
+    const a = ev?.alert;
+    if (!a) continue;
+    try {
+      if (isRemote && !ev.needsBackendRetry) {
+        syncedAny = true;
+        continue;
+      }
+      const form = new FormData();
+      form.append('trigger_type', 'voice');
+      form.append('voice_command', a.voice_command || a.trigger_phrase || DEFAULT_LEVEL1_CMD);
+      form.append('trigger_phrase', a.trigger_phrase || a.voice_command || DEFAULT_LEVEL1_CMD);
+      form.append('emergency_level', String(a.emergency_level || 1));
+      form.append('description', a.description || 'Hands-free voice emergency');
+      if (a.latitude !== null && a.latitude !== undefined && a.longitude !== null && a.longitude !== undefined) {
+        form.append('latitude', String(a.latitude));
+        form.append('longitude', String(a.longitude));
+      }
+      await api('/api/sos', { method: 'POST', body: form });
+      if (ev.emailStatus) state.lastEmailStatus = ev.emailStatus;
+      if (ev.smsStatus) state.lastSmsStatus = ev.smsStatus;
+      syncedAny = true;
+    } catch {
+      // Ignore single replay failure (e.g. duplicate guard)
+    }
+  }
+  window.ProtectHerVoice.clearPendingSync?.();
+  if (syncedAny) {
+    await refreshSession();
+    if (state.currentView === 'sos') await loadSosView();
+    else await loadDashboard();
   }
 }
 
@@ -1387,6 +1980,7 @@ function bindEvents() {
       })
     });
     state.user = user;
+    syncNativeBridgeContext();
     document.getElementById('user-pill').textContent = `👤 ${user.full_name} (${user.role})`;
     renderProfile();
     showToast('Profile and voice keywords updated.');
@@ -1488,68 +2082,167 @@ function bindEvents() {
   });
 
   document.getElementById('test-apk-server-btn')?.addEventListener('click', async () => {
-    const val = (document.getElementById('apk-server-url-input')?.value || '').trim().replace(/\/+$/, '');
+    const rawVal = document.getElementById('apk-server-url-input')?.value || '';
     const statusEl = document.getElementById('apk-server-test-status');
-    if (!val || !/^https?:\/\//i.test(val)) {
-      if (statusEl) statusEl.textContent = 'Enter a valid http:// or https:// server URL first.';
+    const norm = window.ProtectHerNet?.normalizeServerUrl?.(rawVal);
+    if (norm && !norm.ok) {
+      if (statusEl) statusEl.textContent = norm.error;
       return;
     }
-    if (statusEl) statusEl.textContent = `Testing ${val}...`;
-    try {
-      const healthRes = await fetch(`${val}/api/health`);
-      const health = await healthRes.json();
-      if (!healthRes.ok || !health.ok) throw new Error('Health check failed');
-      const token = localStorage.getItem('protecther_auth_token');
-      if (token) {
-        const msRes = await fetch(`${val}/api/system/messaging-status`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (msRes.ok) {
-          const ms = await msRes.json();
-          if (statusEl) {
-            statusEl.textContent = `✅ Connected! Email: ${ms.emailConfigured ? `Ready (${ms.emailProvider})` : 'Not configured in .env'} • SMS: ${ms.smsConfigured ? ms.smsProvider : 'Uses Android SIM / unset'}`;
-          }
-          return;
-        }
+    const targetUrl = norm?.url || rawVal.trim().replace(/\/+$/, '');
+    if (!targetUrl) {
+      if (statusEl) statusEl.textContent = 'Enter a server URL first (e.g. http://127.0.0.1:3000).';
+      return;
+    }
+    const urlInput = document.getElementById('apk-server-url-input');
+    if (urlInput) urlInput.value = targetUrl;
+    if (statusEl) statusEl.textContent = `Testing ${targetUrl}/api/health...`;
+
+    const token = localStorage.getItem('protecther_auth_token') || '';
+    const probe = await window.ProtectHerNet.probeBackendConnection(targetUrl, token);
+    if (statusEl) statusEl.textContent = probe.statusText;
+    if (probe.connected) {
+      state.backendOffline = false;
+      state.lastEmailStatus = '';
+      if (probe.messagingStatus) {
+        state.messagingStatus = probe.messagingStatus;
+      } else {
+        state.messagingStatus = {
+          backendConnected: true,
+          emailConfigured: Boolean(probe.health?.emailConfigured),
+          emailState: probe.health?.emailConfigured ? 'BACKEND_CONNECTED' : 'SMTP_CONFIG_ERROR',
+          emailReason: probe.health?.emailConfigured
+            ? 'Backend Connected — Sign In to verify Gmail SMTP'
+            : 'SMTP Configuration Error: Set Gmail credentials in .env',
+          smtpVerified: probe.health?.smtpVerified ?? null
+        };
       }
-      if (statusEl) statusEl.textContent = '✅ Server reachable. Click Save URL, then Logout & Sign In again to authenticate.';
-    } catch (err) {
-      if (statusEl) statusEl.textContent = `❌ Unreachable at ${val}: ${err.message}`;
+      syncSafetyStatusUi();
+    } else {
+      state.backendOffline = true;
+      state.messagingStatus = {
+        backendConnected: false,
+        emailConfigured: false,
+        emailState: 'BACKEND_OFFLINE',
+        emailReason: probe.statusText
+      };
+      syncSafetyStatusUi();
     }
   });
 
   document.getElementById('save-apk-server-btn')?.addEventListener('click', () => {
-    const val = (document.getElementById('apk-server-url-input')?.value || '').trim().replace(/\/+$/, '');
+    const rawVal = document.getElementById('apk-server-url-input')?.value || '';
     const statusEl = document.getElementById('apk-server-test-status');
-    if (val && !/^https?:\/\//i.test(val)) {
-      showToast('Enter a valid http:// or https:// server URL (or leave blank for offline mode).', 'error');
+    const norm = window.ProtectHerNet?.normalizeServerUrl?.(rawVal) || { ok: true, url: rawVal.trim().replace(/\/+$/, '') };
+    if (!norm.ok) {
+      showToast(norm.error, 'error');
       return;
     }
+    const val = norm.url;
+    const urlInput = document.getElementById('apk-server-url-input');
+    if (urlInput) urlInput.value = val;
     if (val) {
       localStorage.setItem('protecther_server_url', val);
       localStorage.removeItem('protecther_auth_token');
+      syncNativeBridgeContext();
       if (statusEl) statusEl.textContent = `Saved ${val}. Please Logout and Sign In again to authenticate with this server.`;
       showToast('Server URL saved. Sign in again to authenticate with backend.');
     } else {
       localStorage.removeItem('protecther_server_url');
       localStorage.removeItem('protecther_auth_token');
+      syncNativeBridgeContext();
       if (statusEl) statusEl.textContent = 'Offline standalone mode active.';
       showToast('Switched to offline standalone APK mode.');
     }
   });
 
-  document.getElementById('dash-toggle-voice-btn')?.addEventListener('click', toggleVoiceGuard);
-  document.getElementById('toggle-voice-btn').addEventListener('click', toggleVoiceGuard);
+  document.getElementById('cmd-level1-input')?.addEventListener('input', () => {
+    updateCustomVoiceValidationUi();
+  });
+  document.getElementById('cmd-level2-input')?.addEventListener('input', () => {
+    updateCustomVoiceValidationUi();
+  });
+  document.getElementById('test-cmd-l1-btn')?.addEventListener('click', () => startVoiceCommandTest(1));
+  document.getElementById('test-cmd-l2-btn')?.addEventListener('click', () => startVoiceCommandTest(2));
+  document.getElementById('stop-cmd-test-btn')?.addEventListener('click', () => stopVoiceCommandTest(false));
+  document.getElementById('save-voice-cmds-btn')?.addEventListener('click', () => {
+    saveCustomVoiceCommands().catch((err) => showToast(err.message, 'error'));
+  });
+  document.getElementById('restore-voice-cmds-btn')?.addEventListener('click', () => {
+    restoreDefaultVoiceCommands().catch((err) => showToast(err.message, 'error'));
+  });
+
+  document.getElementById('escalate-sos-btn')?.addEventListener('click', () => {
+    escalateActiveSosToLevel2().catch((err) => showToast(err.message, 'error'));
+  });
+  document.getElementById('dash-escalate-sos-btn')?.addEventListener('click', () => {
+    escalateActiveSosToLevel2().catch((err) => showToast(err.message, 'error'));
+  });
+
+  document.getElementById('voice-consent-cancel')?.addEventListener('click', () => {
+    document.getElementById('voice-consent-modal')?.classList.add('hidden');
+  });
+  document.getElementById('voice-consent-confirm')?.addEventListener('click', () => {
+    const checked = document.getElementById('voice-consent-checkbox')?.checked;
+    if (!checked) {
+      showToast('Please check the consent box to enable Voice Guard.', 'error');
+      return;
+    }
+    localStorage.setItem('protecther_voice_consent', '1');
+    window.ProtectHerVoice?.setConsentAccepted?.(true);
+    document.getElementById('voice-consent-modal')?.classList.add('hidden');
+    toggleVoiceGuard(true);
+  });
+
+  document.getElementById('dash-toggle-voice-btn')?.addEventListener('click', () => toggleVoiceGuard(false));
+  document.getElementById('toggle-voice-btn').addEventListener('click', () => toggleVoiceGuard(false));
   document.getElementById('cancel-voice-sos-btn')?.addEventListener('click', () => cancelPendingVoiceTrigger('Emergency trigger cancelled by user.'));
   document.getElementById('send-now-voice-sos-btn')?.addEventListener('click', dispatchPendingVoiceTriggerNow);
   document.getElementById('sos-trigger-btn').addEventListener('click', () => triggerSos('manual', '', 1));
+
+  window.onNativeVoiceStateChanged = (running) => {
+    state.voiceGuardActive = Boolean(running);
+    state.voiceGuardMode = running ? 'android-bg' : 'off';
+    setMicIndicator(running ? 'listening' : 'off', running ? 'LISTENING (ANDROID BG)' : 'MIC OFF');
+    syncSafetyStatusUi();
+  };
+
+  window.onNativeVoiceTestStateChanged = (testing) => {
+    if (!testing && state.cmdTest.active) {
+      stopVoiceCommandTest(true);
+    }
+  };
+
+  window.onNativeSpeechResult = (txt, isFin) => handleRecognizedSpeechText(txt, Boolean(isFin));
+
+  window.onNativeSosStateUpdated = async (payload) => {
+    if (!payload) return;
+    if (payload.emailStatus) state.lastEmailStatus = payload.emailStatus;
+    if (payload.smsStatus) state.lastSmsStatus = payload.smsStatus;
+    if (payload.active && payload.sos) {
+      const s = payload.sos;
+      if (s.id) state.activeSosId = s.id;
+      if (s.emergency_level) state.activeSosLevel = Number(s.emergency_level) || 1;
+      if (s.latitude !== null && s.latitude !== undefined && s.longitude !== null && s.longitude !== undefined) {
+        state.coords = { lat: Number(s.latitude), lng: Number(s.longitude), source: 'gps', error: '', updatedAt: Date.now() };
+      }
+      await pullNativePendingSync().catch(() => {});
+      await refreshSession().catch(() => {});
+      if (state.currentView === 'sos') await loadSosView().catch(() => {});
+      else if (state.currentView === 'dashboard') await loadDashboard().catch(() => {});
+      else syncSafetyStatusUi();
+    } else if (!payload.active) {
+      await refreshSession().catch(() => {});
+      syncSafetyStatusUi();
+    }
+  };
 
   window.onNativeSmsStatus = (info) => {
     if (!info) return;
     if (info.stage === 'delivered') {
       if (info.ok) {
         state.nativeSmsTracker.deliveredOk = (state.nativeSmsTracker.deliveredOk || 0) + 1;
-        state.lastSmsStatus = `Delivery confirmed by carrier (${state.nativeSmsTracker.deliveredOk} part(s))`;
+        state.lastSmsStatus = `SMS Sent — Delivery Confirmed (${state.nativeSmsTracker.deliveredOk} part(s))`;
       }
       syncSafetyStatusUi();
       return;
@@ -1559,15 +2252,15 @@ function bindEvents() {
       state.nativeSmsTracker.sentOk = (state.nativeSmsTracker.sentOk || 0) + 1;
     } else {
       state.nativeSmsTracker.failed += 1;
-      state.nativeSmsTracker.lastError = info.reason || 'Carrier failure';
+      state.nativeSmsTracker.lastError = info.reason || 'SMS Dispatch Failed';
     }
     const t = state.nativeSmsTracker;
     if (t.failed > 0 && t.sentOk === 0) {
-      state.lastSmsStatus = `Failed: ${t.lastError}`;
+      state.lastSmsStatus = t.lastError;
     } else if (t.sentOk > 0 && t.failed > 0) {
-      state.lastSmsStatus = `Partial SMS: ${t.sentOk} sent to carrier, ${t.failed} failed (${t.lastError})`;
+      state.lastSmsStatus = `Partial SMS: ${t.sentOk} SMS Sent, ${t.failed} failed (${t.lastError})`;
     } else if (t.sentOk > 0 && !t.deliveredOk) {
-      state.lastSmsStatus = `Sent to carrier (${t.sentOk} part(s) accepted)`;
+      state.lastSmsStatus = `SMS Sent (${t.sentOk} part(s) confirmed by carrier)`;
     }
     syncSafetyStatusUi();
   };
@@ -1600,6 +2293,7 @@ function bindEvents() {
     state.activeSosId = null;
     state.activeSosLevel = 0;
     if (state.trackingTimer) clearInterval(state.trackingTimer);
+    syncNativeBridgeContext(null);
     showToast('SOS ended. Glad you are safe.');
     await loadSosView();
   };
@@ -1612,6 +2306,13 @@ function bindEvents() {
   startClock();
   bindEvents();
   await refreshSession();
+  await pullNativePendingSync();
+  if (window.ProtectHerVoice?.isListening?.()) {
+    window.onNativeVoiceStateChanged?.(true);
+  }
+  if (!state.user) {
+    state.user = { id: 0, full_name: 'Offline Mode User', role: 'user', level1_command: DEFAULT_LEVEL1_CMD, level2_command: DEFAULT_LEVEL2_CMD };
+  }
   buildNav();
   const initialView =
     state.user.role === 'police'

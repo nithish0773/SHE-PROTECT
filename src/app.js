@@ -6,9 +6,14 @@ import path from 'node:path';
 import multer from 'multer';
 import { fileURLToPath } from 'node:url';
 import { initDatabase } from './db.js';
-import { dispatchSosNotifications, getMessagingStatus } from './notifications.js';
+import { dispatchSosNotifications, getMessagingStatus, verifyMessagingStatus } from './notifications.js';
 import { LEGAL_RIGHTS_GUIDE, EMERGENCY_HELPLINES } from './legalGuide.js';
-import { classifyVoiceCommand } from './voiceCommands.js';
+import {
+  classifyVoiceCommand,
+  DEFAULT_LEVEL1_COMMAND,
+  DEFAULT_LEVEL2_COMMAND,
+  validateVoiceCommands
+} from './voiceCommands.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -49,10 +54,19 @@ function sanitizeUser(row) {
   return safe;
 }
 
-function parseCoordinate(val) {
+function parseCoordinate(val, min = -180, max = 180) {
   if (val === undefined || val === null || val === '') return null;
   const n = Number(val);
-  return Number.isFinite(n) ? n : null;
+  if (!Number.isFinite(n) || n < min || n > max) return null;
+  return n;
+}
+
+function parseCoordinatePair(rawLat, rawLng) {
+  const lat = parseCoordinate(rawLat, -90, 90);
+  const lng = parseCoordinate(rawLng, -180, 180);
+  if (lat === null || lng === null) return { lat: null, lng: null };
+  if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) return { lat: null, lng: null };
+  return { lat, lng };
 }
 
 function isAllowedUpload(file) {
@@ -132,6 +146,7 @@ export function createApp(options = {}) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
       res.setHeader('Vary', 'Origin');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
@@ -276,10 +291,13 @@ export function createApp(options = {}) {
 
   // Health check
   app.get('/api/health', (req, res) => {
+    const ms = getMessagingStatus();
     res.json({
       ok: true,
       service: 'ProtectHer / She Protect',
       secure: Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https'),
+      emailConfigured: ms.emailConfigured,
+      smtpVerified: ms.smtpVerified,
       timestamp: new Date().toISOString()
     });
   });
@@ -384,8 +402,64 @@ export function createApp(options = {}) {
     res.json({ user: req.user, stats, messagingStatus: getMessagingStatus() });
   });
 
-  app.get('/api/system/messaging-status', authenticate, (_req, res) => {
-    res.json(getMessagingStatus());
+  app.get('/api/system/messaging-status', authenticate, async (req, res) => {
+    const verify = req.query?.verify === '1' || req.query?.verify === 'true';
+    const status = await verifyMessagingStatus({
+      verifySmtp: verify,
+      customTransporter: options.emailTransporter || null
+    });
+    res.json(status);
+  });
+
+  // --- Custom Voice Commands Routes ---
+  app.get('/api/voice-commands', authenticate, (req, res) => {
+    const level1 = req.user.level1_command || DEFAULT_LEVEL1_COMMAND;
+    const level2 = req.user.level2_command || DEFAULT_LEVEL2_COMMAND;
+    const validation = validateVoiceCommands(level1, level2);
+    res.json({
+      level1_command: level1,
+      level2_command: level2,
+      voice_keywords: req.user.voice_keywords || level1.toLowerCase(),
+      defaults: {
+        level1_command: DEFAULT_LEVEL1_COMMAND,
+        level2_command: DEFAULT_LEVEL2_COMMAND
+      },
+      validation
+    });
+  });
+
+  app.put('/api/voice-commands', authenticate, (req, res) => {
+    const { level1_command, level2_command, acknowledge_single_word = false, restore_defaults = false } = req.body || {};
+    const targetL1 = restore_defaults ? DEFAULT_LEVEL1_COMMAND : level1_command;
+    const targetL2 = restore_defaults ? DEFAULT_LEVEL2_COMMAND : level2_command;
+
+    const validation = validateVoiceCommands(targetL1, targetL2);
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.errors[0], validation });
+    }
+    if (validation.requiresSingleWordAck && !acknowledge_single_word && !restore_defaults) {
+      return res.status(400).json({
+        error: 'Single-word emergency commands carry false-trigger risk. Please acknowledge the warning after testing before saving.',
+        requiresSingleWordAck: true,
+        validation
+      });
+    }
+
+    const keywordsLower = validation.normalizedLevel1.toLowerCase();
+    db.prepare('UPDATE users SET level1_command = ?, level2_command = ?, voice_keywords = ? WHERE id = ?').run(
+      validation.normalizedLevel1,
+      validation.normalizedLevel2,
+      keywordsLower,
+      req.user.id
+    );
+
+    const updated = sanitizeUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id));
+    res.json({
+      user: updated,
+      level1_command: updated.level1_command,
+      level2_command: updated.level2_command,
+      validation
+    });
   });
 
   // --- Profile Routes ---
@@ -659,8 +733,7 @@ export function createApp(options = {}) {
         emergency_level
       } = req.body;
 
-      const lat = parseCoordinate(latitude);
-      const lng = parseCoordinate(longitude);
+      const { lat, lng } = parseCoordinatePair(latitude, longitude);
       const mapLink = lat !== null && lng !== null ? `https://www.google.com/maps?q=${lat},${lng}` : '';
 
       // Voice recordings / audio attachments are intentionally disabled for SOS alerts
@@ -678,20 +751,23 @@ export function createApp(options = {}) {
         if (!rawCommand) {
           return res.status(400).json({ error: 'Voice emergency command is required.' });
         }
-        const classified = classifyVoiceCommand(rawCommand, req.user.voice_keywords);
+        const classified = classifyVoiceCommand(rawCommand, {
+          level1Command: req.user.level1_command || DEFAULT_LEVEL1_COMMAND,
+          level2Command: req.user.level2_command || DEFAULT_LEVEL2_COMMAND,
+          customKeywords: req.user.voice_keywords
+        });
         if (!classified.matched) {
           return res.status(400).json({ error: 'Unrecognized voice emergency command.' });
         }
-        // Level 2 ("HELP ME POLICE") always overrides Level 1
+        // Level 2 always overrides Level 1
         level = Math.max(level, classified.level);
         emergencyType = level === 2 ? 'High-Risk Emergency' : classified.emergencyType;
-        normalizedCommand = level === 2 ? 'HELP ME POLICE' : classified.command;
+        normalizedCommand = level === 2 ? (req.user.level2_command || DEFAULT_LEVEL2_COMMAND) : classified.command;
       } else if (level === 2) {
         emergencyType = 'High-Risk Emergency';
       }
 
-      // Duplicate prevention: ignore repeated voice trigger at same or lower level within 15 seconds,
-      // while allowing Level 2 ("HELP ME POLICE") to escalate an active Level 1 emergency immediately.
+      // Duplicate prevention: ignore repeated voice trigger at same or lower level within 15 seconds
       if (safeTrigger === 'voice') {
         const recentSameOrHigher = db
           .prepare(
@@ -709,6 +785,81 @@ export function createApp(options = {}) {
             error: `Duplicate emergency alert prevented. Level ${recentSameOrHigher.emergency_level} alert #${recentSameOrHigher.id} is already active.`,
             duplicate: true,
             alert: recentSameOrHigher
+          });
+        }
+      }
+
+      // Escalate existing active Level 1 SOS to Level 2 without creating duplicate SOS records
+      if (level === 2) {
+        const activeLevel1 = db
+          .prepare(
+            `SELECT * FROM sos_alerts
+             WHERE user_id = ? AND status = 'Active' AND emergency_level = 1
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(req.user.id);
+
+        if (activeLevel1) {
+          const nextLat = lat !== null ? lat : activeLevel1.latitude;
+          const nextLng = lng !== null ? lng : activeLevel1.longitude;
+          const nextMap =
+            nextLat !== null && nextLng !== null ? `https://www.google.com/maps?q=${nextLat},${nextLng}` : activeLevel1.map_link || '';
+          const escDesc = description.trim() || activeLevel1.description || 'Escalated to Level 2 Police Emergency';
+
+          db.prepare(
+            `UPDATE sos_alerts
+             SET emergency_level = 2,
+                 emergency_type = 'High-Risk Emergency',
+                 voice_command = ?,
+                 trigger_phrase = ?,
+                 description = ?,
+                 latitude = ?,
+                 longitude = ?,
+                 map_link = ?,
+                 police_assistance_status = 'Initiated (Call 112 Recommended)'
+             WHERE id = ?`
+          ).run(
+            normalizedCommand || activeLevel1.voice_command,
+            trigger_phrase.trim() || normalizedCommand || activeLevel1.trigger_phrase,
+            escDesc,
+            nextLat,
+            nextLng,
+            nextMap,
+            activeLevel1.id
+          );
+
+          if (lat !== null && lng !== null) {
+            db.prepare('INSERT INTO location_history (sos_id, user_id, latitude, longitude) VALUES (?, ?, ?, ?)').run(
+              activeLevel1.id,
+              req.user.id,
+              lat,
+              lng
+            );
+          }
+
+          const updatedAlert = db.prepare('SELECT * FROM sos_alerts WHERE id = ?').get(activeLevel1.id);
+          const contacts = db
+            .prepare('SELECT * FROM emergency_contacts WHERE user_id = ? ORDER BY is_favourite DESC, id ASC')
+            .all(req.user.id);
+          const { notifications, emailSummary, smsSummary, smsText, policeDispatchConfirmed } =
+            await dispatchSosNotifications({
+              db,
+              user: req.user,
+              alert: updatedAlert,
+              contacts,
+              customTransporter: options.emailTransporter,
+              customSmsSender: options.smsSender,
+              isEscalation: true
+            });
+          const finalAlert = db.prepare('SELECT * FROM sos_alerts WHERE id = ?').get(activeLevel1.id);
+          return res.status(200).json({
+            alert: finalAlert,
+            notifications,
+            emailSummary,
+            smsSummary,
+            smsText,
+            policeDispatchConfirmed,
+            escalated: true
           });
         }
       }
@@ -770,8 +921,7 @@ export function createApp(options = {}) {
 
   app.post('/api/sos/:id/location', authenticate, (req, res) => {
     const sosId = Number(req.params.id);
-    const lat = parseCoordinate(req.body.latitude);
-    const lng = parseCoordinate(req.body.longitude);
+    const { lat, lng } = parseCoordinatePair(req.body.latitude, req.body.longitude);
 
     if (lat === null || lng === null) {
       return res.status(400).json({ error: 'Valid latitude and longitude are required.' });
@@ -802,6 +952,65 @@ export function createApp(options = {}) {
     const updated = db.prepare('SELECT * FROM sos_alerts WHERE id = ?').get(sosId);
     const trail = db.prepare('SELECT * FROM location_history WHERE sos_id = ? ORDER BY id ASC').all(sosId);
     res.json({ alert: updated, trail });
+  });
+
+  app.post('/api/sos/:id/escalate', authenticate, async (req, res) => {
+    const sosId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM sos_alerts WHERE id = ? AND user_id = ?').get(sosId, req.user.id);
+    if (!existing) {
+      return res.status(404).json({ error: 'SOS alert not found.' });
+    }
+    if (existing.status !== 'Active') {
+      return res.status(400).json({ error: 'Cannot escalate a resolved SOS alert.' });
+    }
+    if (Number(existing.emergency_level) === 2) {
+      return res.status(200).json({ alert: existing, escalated: false, alreadyLevel2: true });
+    }
+
+    const { lat, lng } = parseCoordinatePair(req.body?.latitude, req.body?.longitude);
+    const nextLat = lat !== null ? lat : existing.latitude;
+    const nextLng = lng !== null ? lng : existing.longitude;
+    const nextMap =
+      nextLat !== null && nextLng !== null ? `https://www.google.com/maps?q=${nextLat},${nextLng}` : existing.map_link || '';
+    const cmd = String(req.body?.voice_command || req.user.level2_command || DEFAULT_LEVEL2_COMMAND).trim().slice(0, 80);
+
+    db.prepare(
+      `UPDATE sos_alerts
+       SET emergency_level = 2,
+           emergency_type = 'High-Risk Emergency',
+           voice_command = ?,
+           latitude = ?,
+           longitude = ?,
+           map_link = ?,
+           police_assistance_status = 'Initiated (Call 112 Recommended)'
+       WHERE id = ?`
+    ).run(cmd, nextLat, nextLng, nextMap, sosId);
+
+    if (lat !== null && lng !== null) {
+      db.prepare('INSERT INTO location_history (sos_id, user_id, latitude, longitude) VALUES (?, ?, ?, ?)').run(
+        sosId,
+        req.user.id,
+        lat,
+        lng
+      );
+    }
+
+    const updatedAlert = db.prepare('SELECT * FROM sos_alerts WHERE id = ?').get(sosId);
+    const contacts = db
+      .prepare('SELECT * FROM emergency_contacts WHERE user_id = ? ORDER BY is_favourite DESC, id ASC')
+      .all(req.user.id);
+    const { notifications, emailSummary, smsSummary, smsText, policeDispatchConfirmed } =
+      await dispatchSosNotifications({
+        db,
+        user: req.user,
+        alert: updatedAlert,
+        contacts,
+        customTransporter: options.emailTransporter,
+        customSmsSender: options.smsSender,
+        isEscalation: true
+      });
+    const finalAlert = db.prepare('SELECT * FROM sos_alerts WHERE id = ?').get(sosId);
+    res.json({ alert: finalAlert, notifications, emailSummary, smsSummary, smsText, policeDispatchConfirmed, escalated: true });
   });
 
   app.post('/api/sos/:id/resolve', authenticate, (req, res) => {

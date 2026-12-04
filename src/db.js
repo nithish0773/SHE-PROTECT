@@ -30,6 +30,8 @@ export function initDatabase(dbPath) {
       rating REAL DEFAULT 4.5,
       location_city TEXT DEFAULT 'Mysuru',
       voice_keywords TEXT DEFAULT 'help me,save me,sos,protect me,bachao',
+      level1_command TEXT DEFAULT 'HELP ME',
+      level2_command TEXT DEFAULT 'HELP ME POLICE',
       is_active INTEGER DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -152,6 +154,8 @@ function ensureSchemaMigrations(db) {
     }
   };
 
+  addColumnIfMissing('users', 'level1_command', "TEXT DEFAULT 'HELP ME'");
+  addColumnIfMissing('users', 'level2_command', "TEXT DEFAULT 'HELP ME POLICE'");
   addColumnIfMissing('emergency_contacts', 'is_favourite', 'INTEGER NOT NULL DEFAULT 0');
   addColumnIfMissing('sos_alerts', 'emergency_level', 'INTEGER NOT NULL DEFAULT 1');
   addColumnIfMissing('sos_alerts', 'emergency_type', "TEXT NOT NULL DEFAULT 'Normal Emergency'");

@@ -1,4 +1,150 @@
 (() => {
+  const realFetch = window.fetch.bind(window);
+
+  function isLocalOrPrivateHost(hostname = '') {
+    const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return false;
+    if (h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '10.0.2.2') return true;
+    if (h.startsWith('192.168.') || h.startsWith('10.')) return true;
+    if (h.startsWith('172.')) {
+      const parts = h.split('.');
+      const second = Number(parts[1]);
+      if (Number.isInteger(second) && second >= 16 && second <= 31) return true;
+    }
+    return false;
+  }
+
+  function normalizeServerUrl(raw = '') {
+    let val = String(raw || '').trim();
+    if (!val) return { ok: true, url: '', error: '' };
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(val)) {
+      const hostPart = val.split('/')[0].split(':')[0];
+      const scheme = isLocalOrPrivateHost(hostPart) ? 'http://' : 'https://';
+      val = `${scheme}${val}`;
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(val);
+    } catch {
+      return { ok: false, url: '', error: 'Enter a valid http:// or https:// server URL.' };
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      return { ok: false, url: '', error: 'Only http:// or https:// server URLs are supported.' };
+    }
+    if (parsedUrl.protocol === 'http:' && !isLocalOrPrivateHost(parsedUrl.hostname)) {
+      return {
+        ok: false,
+        url: '',
+        error: 'Remote public servers require https://. Plain http:// is allowed only for 127.0.0.1 / local Wi-Fi IPs.'
+      };
+    }
+    let cleanPath = (parsedUrl.pathname || '').replace(/\/+$/, '');
+    cleanPath = cleanPath.replace(/\/api(\/health)?$/i, '');
+    const normalized = `${parsedUrl.protocol}//${parsedUrl.host}${cleanPath}`;
+    return { ok: true, url: normalized, error: '' };
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      return await realFetch(url, {
+        ...options,
+        cache: 'no-store',
+        mode: 'cors',
+        ...(controller && !options.signal ? { signal: controller.signal } : {})
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function probeBackendConnection(rawUrl, authToken = '') {
+    const norm = normalizeServerUrl(rawUrl);
+    if (!norm.ok || !norm.url) {
+      return {
+        connected: false,
+        url: '',
+        statusText: norm.error || 'Enter a server URL first (e.g. http://127.0.0.1:3000).'
+      };
+    }
+    let healthRes;
+    let health = {};
+    try {
+      healthRes = await fetchWithTimeout(`${norm.url}/api/health`, { method: 'GET' }, 6000);
+      health = await healthRes.json().catch(() => ({}));
+    } catch (err) {
+      const msg = err?.name === 'AbortError' ? 'Timed out after 6s' : (err?.message || 'Network error');
+      return {
+        connected: false,
+        url: norm.url,
+        statusText: `❌ Backend Unreachable at ${norm.url} (${msg}). Verify npm start & adb reverse tcp:3000 tcp:3000.`
+      };
+    }
+    if (!healthRes.ok || health.ok !== true) {
+      return {
+        connected: false,
+        url: norm.url,
+        statusText: `❌ Backend responded with HTTP ${healthRes.status} at ${norm.url}.`
+      };
+    }
+
+    const token = String(authToken || '').trim();
+    if (token) {
+      try {
+        const msRes = await fetchWithTimeout(
+          `${norm.url}/api/system/messaging-status?verify=1`,
+          { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
+          6000
+        );
+        if (msRes.ok) {
+          const ms = await msRes.json().catch(() => ({}));
+          const emailLabel = ms.smtpVerified
+            ? `Gmail SMTP Verified (${ms.emailProvider})`
+            : (!ms.emailConfigured || ms.emailState === 'SMTP_CONFIG_ERROR' || ms.smtpVerified === false)
+              ? (ms.emailReason || 'SMTP Configuration Error')
+              : `${ms.emailProvider || 'Gmail'} configured`;
+          return {
+            connected: true,
+            authenticated: true,
+            url: norm.url,
+            health,
+            messagingStatus: ms,
+            statusText: `✅ Backend Connected (${norm.url}) • Email: ${emailLabel} • SMS: ${ms.smsConfigured ? ms.smsProvider : 'Uses Android SIM / unset'}`
+          };
+        }
+        if (msRes.status === 401) {
+          return {
+            connected: true,
+            authenticated: false,
+            url: norm.url,
+            health,
+            statusText: `✅ Backend Connected (${norm.url}) • Click Save URL & Sign In to link session and verify Gmail SMTP.`
+          };
+        }
+      } catch {
+        // Health succeeded cleanly; return connected with basic info below
+      }
+    }
+
+    const emailNote = health.emailConfigured
+      ? 'Gmail configured in .env'
+      : 'SMTP Configuration Error: Set Gmail credentials in .env';
+    return {
+      connected: true,
+      authenticated: false,
+      url: norm.url,
+      health,
+      statusText: `✅ Backend Connected (${norm.url}) • ${emailNote}. Save URL & Sign In to sync.`
+    };
+  }
+
+  window.ProtectHerNet = {
+    isLocalOrPrivateHost,
+    normalizeServerUrl,
+    probeBackendConnection
+  };
+
   const isBundledApk =
     window.location.hostname === 'appassets.androidplatform.net' ||
     window.location.hostname === 'protecther.app' ||
@@ -252,9 +398,69 @@
     });
   }
 
+  const DEFAULT_LEVEL1_COMMAND = 'HELP ME';
+  const DEFAULT_LEVEL2_COMMAND = 'HELP ME POLICE';
+  const COMMON_FALSE_TRIGGER_WORDS = new Set([
+    'help', 'police', 'hey', 'hi', 'hello', 'ok', 'okay', 'yes', 'no', 'stop', 'start', 'call', 'phone', 'home', 'go', 'come', 'please', 'sorry', 'wait'
+  ]);
+
+  function normalizeVoicePhrase(value) {
+    return String(value || '')
+      .toUpperCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function validateVoiceCommands(rawLevel1, rawLevel2) {
+    const level1 = normalizeVoicePhrase(rawLevel1);
+    const level2 = normalizeVoicePhrase(rawLevel2);
+    const errors = [];
+    const warnings = [];
+    if (!level1 || !level2) {
+      errors.push('Both Level 1 and Level 2 voice commands are required.');
+    } else {
+      if (level1.length < 2 || level1.length > 50 || level2.length < 2 || level2.length > 50) {
+        errors.push('Each voice command must be between 2 and 50 characters.');
+      }
+      const l1Words = level1.split(' ').filter(Boolean);
+      const l2Words = level2.split(' ').filter(Boolean);
+      if (l1Words.length > 6 || l2Words.length > 6) {
+        errors.push('Each voice command may contain at most 6 words.');
+      }
+      if (level1 === level2) {
+        errors.push('Level 1 and Level 2 commands must be different.');
+      }
+      const esc2 = level2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (level1 !== level2 && new RegExp(`(^|\\s)${esc2}(\\s|$)`).test(level1)) {
+        errors.push('Level 1 command cannot contain the Level 2 command.');
+      }
+      let singleWordDetected = false;
+      if (l1Words.length === 1) {
+        singleWordDetected = true;
+        warnings.push(`Level 1 ("${level1}") is a single word and may trigger accidentally during normal speech.`);
+      }
+      if (l2Words.length === 1) {
+        singleWordDetected = true;
+        warnings.push(`Level 2 ("${level2}") is a single word and may escalate emergency alerts accidentally.`);
+      }
+      if (COMMON_FALSE_TRIGGER_WORDS.has(level1.toLowerCase()) || COMMON_FALSE_TRIGGER_WORDS.has(level2.toLowerCase())) {
+        warnings.push('Very common everyday words can cause unintended triggers.');
+      }
+      if (errors.length === 0) {
+        return { valid: true, errors, warnings, level1, level2, singleWordDetected };
+      }
+    }
+    return { valid: false, errors, warnings, level1, level2, singleWordDetected: false };
+  }
+
   function safeUser(u) {
     const { password, ...rest } = u;
-    return rest;
+    return {
+      ...rest,
+      level1_command: normalizeVoicePhrase(rest.level1_command) || DEFAULT_LEVEL1_COMMAND,
+      level2_command: normalizeVoicePhrase(rest.level2_command) || DEFAULT_LEVEL2_COMMAND
+    };
   }
 
   function blobToDataUrl(blob) {
@@ -267,8 +473,6 @@
     });
   }
 
-  const realFetch = window.fetch.bind(window);
-
   window.fetch = async (input, init = {}) => {
     const urlStr = typeof input === 'string' ? input : input.url;
     const parsed = new URL(urlStr, window.location.origin);
@@ -276,7 +480,23 @@
       return realFetch(input, init);
     }
 
-    const remoteBase = (localStorage.getItem(SERVER_URL_KEY) || '').trim().replace(/\/+$/, '');
+    // Explicit cross-origin API calls (e.g. http://127.0.0.1:3000/api/health during Test Connection)
+    // must hit that exact target directly instead of being overridden by stale localStorage or offline mocks.
+    if (parsed.origin !== window.location.origin) {
+      try {
+        return await realFetch(parsed.href, init);
+      } catch (err) {
+        return jsonRes(
+          {
+            error: `Backend Offline / Unreachable at ${parsed.origin} (${err.message || 'Network error'}).`
+          },
+          503
+        );
+      }
+    }
+
+    const remoteNorm = normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY) || '');
+    const remoteBase = remoteNorm.ok ? remoteNorm.url : '';
     if (remoteBase && /^https?:\/\//i.test(remoteBase)) {
       const headers = new Headers(init.headers || {});
       const token = localStorage.getItem(TOKEN_KEY);
@@ -358,6 +578,8 @@
         rating: 4.7,
         location_city: 'Mysuru',
         voice_keywords: 'help me,save me,sos,bachao',
+        level1_command: DEFAULT_LEVEL1_COMMAND,
+        level2_command: DEFAULT_LEVEL2_COMMAND,
         is_active: 1,
         created_at: new Date().toISOString().slice(0, 10)
       };
@@ -393,7 +615,7 @@
     }
 
     if (path === '/api/auth/me') {
-      let smsDiag = { hasSmsPermission: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), simReady: false, simState: 'Unknown' };
+      let smsDiag = { hasSmsPermission: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), simReady: false, simState: 'Unknown', statusText: '' };
       try {
         if (window.ProtectHerDispatch?.getSmsDiagnosticsJson) {
           smsDiag = JSON.parse(window.ProtectHerDispatch.getSmsDiagnosticsJson() || '{}');
@@ -401,20 +623,22 @@
       } catch {
         // ignore
       }
-      const smsReady = Boolean(smsDiag.hasSmsPermission && smsDiag.simReady);
+      const smsReady = Boolean(smsDiag.hasSmsPermission && smsDiag.simReady && smsDiag.smsCategory === 'READY');
       return jsonRes({
         user: safeUser(me),
         messagingStatus: {
+          backendConnected: false,
           emailConfigured: false,
           emailProvider: null,
-          emailReason: 'Offline APK Mode — connect Backend Server URL for Gmail delivery',
+          emailState: 'BACKEND_OFFLINE',
+          emailReason: 'Backend Offline (Offline APK Mode — Connect Server URL in Profile for Gmail)',
           smsConfigured: smsReady,
           smsProvider: smsReady ? 'Android Device SIM (SmsManager)' : null,
-          smsReason: !smsDiag.hasSmsPermission
-            ? 'Android SEND_SMS permission required'
+          smsReason: smsDiag.statusText || (!smsDiag.hasSmsPermission
+            ? 'SMS Dispatch Failed: SEND_SMS permission required'
             : !smsDiag.simReady
-              ? `No active SIM (${smsDiag.simState || 'Absent'})`
-              : ''
+              ? `SIM Not Ready (${smsDiag.simState || 'Absent'})`
+              : '')
         },
         stats: {
           complaintsCount: db.complaints.filter((c) => c.user_id === me.id).length,
@@ -427,7 +651,7 @@
     }
 
     if (path === '/api/system/messaging-status') {
-      let smsDiag = { hasSmsPermission: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), simReady: false, simState: 'Unknown' };
+      let smsDiag = { hasSmsPermission: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), simReady: false, simState: 'Unknown', statusText: '' };
       try {
         if (window.ProtectHerDispatch?.getSmsDiagnosticsJson) {
           smsDiag = JSON.parse(window.ProtectHerDispatch.getSmsDiagnosticsJson() || '{}');
@@ -435,18 +659,20 @@
       } catch {
         // ignore
       }
-      const smsReady = Boolean(smsDiag.hasSmsPermission && smsDiag.simReady);
+      const smsReady = Boolean(smsDiag.hasSmsPermission && smsDiag.simReady && smsDiag.smsCategory === 'READY');
       return jsonRes({
+        backendConnected: false,
         emailConfigured: false,
         emailProvider: null,
-        emailReason: 'Offline APK Mode — connect Backend Server URL for Gmail delivery',
+        emailState: 'BACKEND_OFFLINE',
+        emailReason: 'Backend Offline (Offline APK Mode — Connect Server URL in Profile for Gmail)',
         smsConfigured: smsReady,
         smsProvider: smsReady ? 'Android Device SIM (SmsManager)' : null,
-        smsReason: !smsDiag.hasSmsPermission
-          ? 'Android SEND_SMS permission required'
+        smsReason: smsDiag.statusText || (!smsDiag.hasSmsPermission
+          ? 'SMS Dispatch Failed: SEND_SMS permission required'
           : !smsDiag.simReady
-            ? `No active SIM (${smsDiag.simState || 'Absent'})`
-            : ''
+            ? `SIM Not Ready (${smsDiag.simState || 'Absent'})`
+            : '')
       });
     }
 
@@ -462,6 +688,56 @@
       }
       saveDb(db);
       return jsonRes({ user: safeUser(me) });
+    }
+
+    if (path === '/api/voice-commands' && method === 'GET') {
+      const level1 = normalizeVoicePhrase(me.level1_command) || DEFAULT_LEVEL1_COMMAND;
+      const level2 = normalizeVoicePhrase(me.level2_command) || DEFAULT_LEVEL2_COMMAND;
+      const validation = validateVoiceCommands(level1, level2);
+      return jsonRes({
+        level1_command: level1,
+        level2_command: level2,
+        voice_keywords: me.voice_keywords || level1.toLowerCase(),
+        defaults: {
+          level1_command: DEFAULT_LEVEL1_COMMAND,
+          level2_command: DEFAULT_LEVEL2_COMMAND
+        },
+        validation
+      });
+    }
+
+    if (path === '/api/voice-commands' && method === 'PUT') {
+      const restore = Boolean(body.restore_defaults ?? body.restoreDefaults);
+      if (restore) {
+        me.level1_command = DEFAULT_LEVEL1_COMMAND;
+        me.level2_command = DEFAULT_LEVEL2_COMMAND;
+        me.voice_keywords = DEFAULT_LEVEL1_COMMAND.toLowerCase();
+        saveDb(db);
+        return jsonRes({
+          user: safeUser(me),
+          level1_command: me.level1_command,
+          level2_command: me.level2_command,
+          validation: validateVoiceCommands(me.level1_command, me.level2_command)
+        });
+      }
+      const v = validateVoiceCommands(body.level1_command ?? body.level1Command, body.level2_command ?? body.level2Command);
+      if (!v.valid) {
+        return jsonRes({ error: v.errors[0], validation: v }, 400);
+      }
+      const ack = Boolean(body.acknowledge_single_word ?? body.acknowledgeSingleWordWarning);
+      if (v.singleWordDetected && !ack) {
+        return jsonRes({ error: 'Single-word emergency commands require acknowledgement after testing before saving.', requiresSingleWordAck: true, validation: v }, 400);
+      }
+      me.level1_command = v.level1;
+      me.level2_command = v.level2;
+      me.voice_keywords = v.level1.toLowerCase();
+      saveDb(db);
+      return jsonRes({
+        user: safeUser(me),
+        level1_command: me.level1_command,
+        level2_command: me.level2_command,
+        validation: v
+      });
     }
 
     if (path === '/api/profile/password' && method === 'PUT') {
@@ -593,33 +869,68 @@
       let emergencyType = safeTrigger === 'voice' ? 'Normal Emergency' : 'Manual SOS';
       let cmd = rawCmd;
 
+      const configuredL1 = normalizeVoicePhrase(me.level1_command) || DEFAULT_LEVEL1_COMMAND;
+      const configuredL2 = normalizeVoicePhrase(me.level2_command) || DEFAULT_LEVEL2_COMMAND;
+
       if (safeTrigger === 'voice') {
         if (!rawCmd) {
           return jsonRes({ error: 'Voice emergency command is required.' }, 400);
         }
-        const normalized = rawCmd.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-        if (/(^|\s)help me police(\s|$)/.test(normalized)) {
+        const normalized = normalizeVoicePhrase(rawCmd);
+        const hasPhrase = (haystack, phrase) => {
+          const clean = normalizeVoicePhrase(phrase);
+          if (!clean) return false;
+          const esc = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(^|\\s)${esc}(\\s|$)`).test(haystack);
+        };
+
+        if (hasPhrase(normalized, configuredL2) || (configuredL2 !== DEFAULT_LEVEL2_COMMAND && hasPhrase(normalized, DEFAULT_LEVEL2_COMMAND))) {
           level = 2;
           emergencyType = 'High-Risk Emergency';
-          cmd = 'HELP ME POLICE';
+          cmd = hasPhrase(normalized, configuredL2) ? configuredL2 : DEFAULT_LEVEL2_COMMAND;
+        } else if (hasPhrase(normalized, configuredL1)) {
+          level = 1;
+          emergencyType = 'Normal Emergency';
+          cmd = configuredL1;
         } else {
-          const phrases = new Set(['help me']);
+          const phrases = new Set([DEFAULT_LEVEL1_COMMAND]);
           for (const p of String(me.voice_keywords || '').split(',')) {
-            const clean = p.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-            if (clean && clean !== 'help me police') phrases.add(clean);
+            const clean = normalizeVoicePhrase(p);
+            if (clean && clean !== configuredL2 && clean !== DEFAULT_LEVEL2_COMMAND) phrases.add(clean);
           }
-          const matchedPhrase = [...phrases].find((p) => {
-            const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            return new RegExp(`(^|\\s)${esc}(\\s|$)`).test(normalized);
-          });
+          const matchedPhrase = [...phrases].find((p) => hasPhrase(normalized, p));
           if (!matchedPhrase) {
             return jsonRes({ error: 'Unrecognized voice emergency command.' }, 400);
           }
-          cmd = level === 2 ? 'HELP ME POLICE' : matchedPhrase.toUpperCase();
+          cmd = level === 2 ? configuredL2 : matchedPhrase;
           emergencyType = level === 2 ? 'High-Risk Emergency' : 'Normal Emergency';
         }
       } else if (level === 2) {
         emergencyType = 'High-Risk Emergency';
+      }
+
+      const activeAlert = db.sosAlerts.slice().reverse().find((s) => s.user_id === me.id && s.status === 'Active');
+      if (activeAlert && Number(activeAlert.emergency_level || 1) === 1 && level === 2) {
+        activeAlert.emergency_level = 2;
+        activeAlert.emergency_type = 'High-Risk Emergency';
+        activeAlert.trigger_phrase = cmd || configuredL2;
+        activeAlert.voice_command = cmd || configuredL2;
+        activeAlert.latitude = hasCoords ? lat : activeAlert.latitude;
+        activeAlert.longitude = hasCoords ? lng : activeAlert.longitude;
+        activeAlert.map_link = mapLink || activeAlert.map_link;
+        activeAlert.police_assistance_status = 'Internal Portal Alerted — Call 112 Directly';
+        activeAlert.escalated_at = new Date().toLocaleString('en-IN');
+        saveDb(db);
+        const contacts = db.contacts.filter((c) => c.user_id === me.id);
+        return jsonRes({
+          alert: activeAlert,
+          escalated: true,
+          notifications: [],
+          policeDispatchConfirmed: false,
+          smsText: `SHE PROTECT – LEVEL 2 ESCALATION EMERGENCY ALERT\nUser: ${me.full_name}\nLocation: ${activeAlert.map_link || 'Location unavailable'}\nGPS: ${activeAlert.latitude ?? 'NA'}, ${activeAlert.longitude ?? 'NA'}`,
+          emailSummary: { configured: false, provider: null, attempted: 0, sent: 0, failed: 0, skipped: contacts.length, status: 'Not Sent — Offline APK Mode (Connect Backend Server URL for Gmail)' },
+          smsSummary: { configured: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), provider: null, attempted: contacts.filter((c) => c.phone).length, sent: 0, failed: 0, skipped: 0, status: 'Checking Android SIM & Carrier...' }
+        }, 200);
       }
 
       if (safeTrigger === 'voice') {
@@ -719,11 +1030,12 @@
         emailSummary: {
           configured: false,
           provider: null,
+          state: 'BACKEND_OFFLINE',
           attempted: 0,
           sent: 0,
           failed: 0,
           skipped: contacts.length,
-          status: 'Not Sent — Offline APK Mode (Connect Backend Server URL for Gmail)'
+          status: 'Backend Offline (Connect Server URL in Profile for Gmail)'
         },
         smsSummary: {
           configured: hasNativeSms,
@@ -732,7 +1044,7 @@
           sent: 0,
           failed: 0,
           skipped: hasNativeSms ? 0 : contacts.length,
-          status: hasNativeSms ? 'Checking Android SIM & Carrier...' : 'Failed: Android SEND_SMS permission not granted'
+          status: hasNativeSms ? 'Awaiting Android SIM & Carrier Check...' : 'SMS Dispatch Failed: Android SEND_SMS permission not granted'
         }
       }, 201);
     }
@@ -748,10 +1060,35 @@
       return jsonRes({ alert, trail: [] });
     }
 
+    if (path.match(/^\/api\/sos\/\d+\/escalate$/) && method === 'POST') {
+      const sosId = Number(path.split('/')[3]);
+      const alert = db.sosAlerts.find((s) => s.id === sosId && s.user_id === me.id);
+      if (!alert) return jsonRes({ error: 'SOS alert not found.' }, 404);
+      if (alert.status !== 'Active') return jsonRes({ error: 'Only active SOS alerts can be escalated.' }, 400);
+      alert.emergency_level = 2;
+      alert.emergency_type = 'High-Risk Emergency';
+      alert.trigger_phrase = body.voice_command || normalizeVoicePhrase(me.level2_command) || DEFAULT_LEVEL2_COMMAND;
+      alert.voice_command = alert.trigger_phrase;
+      alert.police_assistance_status = 'Internal Portal Alerted — Call 112 Directly';
+      alert.escalated_at = new Date().toLocaleString('en-IN');
+      saveDb(db);
+      return jsonRes({
+        alert,
+        escalated: true,
+        notifications: [],
+        policeDispatchConfirmed: false,
+        emailSummary: { configured: false, status: 'Not Sent — Offline APK Mode' },
+        smsSummary: { configured: Boolean(window.ProtectHerDispatch?.hasSmsPermission?.()), status: 'Checking Android SIM & Carrier...' }
+      });
+    }
+
     if (path.match(/^\/api\/sos\/\d+\/resolve$/) && method === 'POST') {
       const sosId = Number(path.split('/')[3]);
       const alert = db.sosAlerts.find((s) => s.id === sosId);
       if (!alert) return jsonRes({ error: 'SOS alert not found.' }, 404);
+      if (alert.user_id !== me.id && !['police', 'admin'].includes(me.role)) {
+        return jsonRes({ error: 'Not authorized to resolve this alert.' }, 403);
+      }
       alert.status = 'Resolved';
       alert.resolved_at = new Date().toISOString();
       saveDb(db);

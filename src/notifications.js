@@ -87,18 +87,113 @@ export function getSmsProviderConfig() {
   return { configured: false, provider: null };
 }
 
+let cachedSmtpVerify = null;
+
+function sanitizeSmtpError(err) {
+  const raw = String(err?.message || 'SMTP verification failed');
+  return raw
+    .replace(/([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)/g, '***@$2')
+    .replace(/\b[A-Za-z0-9_-]{16,}\b/g, '***')
+    .slice(0, 140);
+}
+
 /**
  * Report current backend Email and SMS configuration readiness (no secrets leaked).
  */
 export function getMessagingStatus() {
   const email = createEmailTransport();
   const sms = getSmsProviderConfig();
+  const envKey = `${process.env.GMAIL_USER || ''}|${Boolean(process.env.GMAIL_APP_PASSWORD)}|${Boolean(process.env.GMAIL_REFRESH_TOKEN)}|${process.env.SMTP_HOST || ''}`;
+  const validCache = cachedSmtpVerify && cachedSmtpVerify.envKey === envKey && (Date.now() - cachedSmtpVerify.checkedAt < 30000);
+
+  let emailState = 'SMTP_CONFIG_ERROR';
+  let emailReason = 'SMTP Configuration Error: Set GMAIL_USER and GMAIL_APP_PASSWORD in backend .env';
+  let smtpVerified = false;
+  let smtpError = null;
+
+  if (email) {
+    if (validCache && !cachedSmtpVerify.ok) {
+      emailState = 'SMTP_CONFIG_ERROR';
+      smtpVerified = false;
+      smtpError = cachedSmtpVerify.error;
+      emailReason = `SMTP Configuration Error: ${smtpError}`;
+    } else if (validCache && cachedSmtpVerify.ok) {
+      emailState = 'BACKEND_CONNECTED';
+      smtpVerified = true;
+      emailReason = `Backend Connected (${email.provider} SMTP verified)`;
+    } else {
+      emailState = 'BACKEND_CONNECTED';
+      smtpVerified = null;
+      emailReason = `Backend Connected (${email.provider} configured)`;
+    }
+  }
+
   return {
+    backendConnected: true,
     emailConfigured: Boolean(email),
     emailProvider: email?.provider || null,
+    emailState,
+    emailReason,
+    smtpVerified,
+    smtpError,
     smsConfigured: sms.configured,
     smsProvider: sms.provider
   };
+}
+
+/**
+ * Verify backend Gmail/SMTP authentication actively without exposing secrets.
+ */
+export async function verifyMessagingStatus({ verifySmtp = true, customTransporter = null } = {}) {
+  const base = getMessagingStatus();
+  const envKey = `${process.env.GMAIL_USER || ''}|${Boolean(process.env.GMAIL_APP_PASSWORD)}|${Boolean(process.env.GMAIL_REFRESH_TOKEN)}|${process.env.SMTP_HOST || ''}`;
+  const email = customTransporter ? { provider: 'Custom SMTP', transporter: customTransporter } : createEmailTransport();
+
+  if (!email) {
+    return {
+      ...base,
+      emailConfigured: false,
+      emailState: 'SMTP_CONFIG_ERROR',
+      smtpVerified: false,
+      smtpError: 'Missing Gmail or SMTP credentials in .env',
+      emailReason: 'SMTP Configuration Error: Set GMAIL_USER and GMAIL_APP_PASSWORD in backend .env'
+    };
+  }
+
+  if (!verifySmtp) {
+    return base;
+  }
+
+  try {
+    if (typeof email.transporter.verify === 'function') {
+      await Promise.race([
+        email.transporter.verify(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('SMTP verify timed out')), 4500))
+      ]);
+    }
+    cachedSmtpVerify = { ok: true, error: null, checkedAt: Date.now(), envKey };
+    return {
+      ...base,
+      emailConfigured: true,
+      emailProvider: email.provider,
+      emailState: 'BACKEND_CONNECTED',
+      smtpVerified: true,
+      smtpError: null,
+      emailReason: `Backend Connected (${email.provider} SMTP verified)`
+    };
+  } catch (err) {
+    const cleanErr = sanitizeSmtpError(err);
+    cachedSmtpVerify = { ok: false, error: cleanErr, checkedAt: Date.now(), envKey };
+    return {
+      ...base,
+      emailConfigured: true,
+      emailProvider: email.provider,
+      emailState: 'SMTP_CONFIG_ERROR',
+      smtpVerified: false,
+      smtpError: cleanErr,
+      emailReason: `SMTP Configuration Error: ${cleanErr}`
+    };
+  }
 }
 
 function isPlaceholderEmail(email = '') {
@@ -237,7 +332,15 @@ export function formatSmsAlertBody({ userName, level, mapLink, coordsText, times
  * @param {Function} [params.customSmsSender]
  * @returns {Promise<{ notifications: Array<object>, emailSummary: object, smsSummary: object, policeDispatchConfirmed: boolean }>}
  */
-export async function dispatchSosNotifications({ db, user, alert, contacts, customTransporter, customSmsSender }) {
+export async function dispatchSosNotifications({
+  db,
+  user,
+  alert,
+  contacts,
+  customTransporter,
+  customSmsSender,
+  isEscalation = false
+}) {
   const transportConfig = customTransporter
     ? {
         transporter: customTransporter,
@@ -251,7 +354,6 @@ export async function dispatchSosNotifications({ db, user, alert, contacts, cust
     : getSmsProviderConfig();
 
   const level = Number(alert.emergency_level) === 2 ? 2 : 1;
-  const levelLabel = level === 2 ? 'LEVEL 2 – High-Risk Emergency' : 'LEVEL 1 – Normal Emergency';
   const rawDate = alert.created_at
     ? new Date(alert.created_at.replace(' ', 'T') + (alert.created_at.includes('Z') ? '' : 'Z'))
     : new Date();
@@ -328,18 +430,15 @@ export async function dispatchSosNotifications({ db, user, alert, contacts, cust
 
   const subject =
     level === 2
-      ? 'SHE PROTECT – HIGH PRIORITY EMERGENCY ALERT'
+      ? isEscalation
+        ? 'SHE PROTECT – LEVEL 2 ESCALATION EMERGENCY ALERT'
+        : 'SHE PROTECT – HIGH PRIORITY EMERGENCY ALERT'
       : 'SHE PROTECT – EMERGENCY ALERT';
 
-  const triggerLabel =
-    alert.trigger_type === 'voice'
-      ? `Voice Command ("${alert.voice_command || alert.trigger_phrase || 'SOS'}")`
-      : 'Manual SOS Button';
-
   const emailBody = [
-    'SHE PROTECT Emergency Alert',
+    isEscalation ? 'SHE PROTECT Emergency Alert (ESCALATED TO LEVEL 2)' : 'SHE PROTECT Emergency Alert',
     `User: ${user.full_name}`,
-    `Emergency Level: LEVEL ${level}`,
+    `Emergency Level: LEVEL ${level}${isEscalation ? ' (Escalated from Level 1)' : ''}`,
     `Date and Time: ${timestamp}`,
     `GPS Coordinates: ${coordsText}`,
     `Google Maps Location: ${mapLink}`,
@@ -484,9 +583,10 @@ export async function dispatchSosNotifications({ db, user, alert, contacts, cust
     });
   }
 
-  let emailSummaryStatus = 'Not Sent (Gmail / SMTP Not Configured)';
+  let emailLastError = null;
+  let emailSummaryStatus = 'SMTP Configuration Error (Gmail / SMTP Not Configured)';
   if (!transportConfig) {
-    emailSummaryStatus = 'Not Sent (Gmail / SMTP Not Configured)';
+    emailSummaryStatus = 'SMTP Configuration Error (Gmail / SMTP Not Configured)';
   } else if (emailAttempted === 0) {
     emailSummaryStatus = 'No Deliverable Contact Emails';
   } else if (emailSent === emailAttempted) {
@@ -494,7 +594,8 @@ export async function dispatchSosNotifications({ db, user, alert, contacts, cust
   } else if (emailSent > 0) {
     emailSummaryStatus = `Partial Delivery (${emailSent}/${emailAttempted} sent, ${emailFailed} failed)`;
   } else {
-    emailSummaryStatus = `Failed (0/${emailAttempted} sent)`;
+    emailLastError = logs.find((l) => l.email_status?.startsWith('Failed:'))?.email_status || 'SMTP dispatch rejected';
+    emailSummaryStatus = `Failed (0/${emailAttempted} sent): ${emailLastError.replace(/^Failed:\s*/i, '')}`;
   }
 
   let smsSummaryStatus = 'Not Sent (SMS Provider Not Configured)';
@@ -528,10 +629,12 @@ export async function dispatchSosNotifications({ db, user, alert, contacts, cust
     emailSummary: {
       configured: Boolean(transportConfig),
       provider: transportConfig?.provider || null,
+      state: !transportConfig ? 'SMTP_CONFIG_ERROR' : emailSent > 0 ? 'EMAIL_SENT' : emailFailed > 0 ? 'EMAIL_FAILED' : 'EMAIL_SKIPPED',
       attempted: emailAttempted,
       sent: emailSent,
       failed: emailFailed,
       skipped: emailSkipped,
+      lastError: emailLastError,
       status: emailSummaryStatus
     },
     smsSummary: {

@@ -100,6 +100,7 @@
           </div>
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
             <span id="dash-voice-badge" class="status-badge badge-amber">Standby (Off)</span>
+            <button type="button" class="btn btn-purple" data-nav="profile" style="padding: 8px 12px; font-size: 0.84rem;">⚙️ Customize Commands</button>
             <button type="button" id="dash-toggle-voice-btn" class="btn btn-emerald">Enable Voice Guard</button>
           </div>
         </div>
@@ -120,6 +121,7 @@
         <div id="dash-voice-transcript" style="font-size: 0.82rem; color: var(--muted); margin-top: 10px;">
           Voice Guard is off. Enable it to listen hands-free for "HELP ME" (Level 1) or "HELP ME POLICE" (Level 2).
         </div>
+        <div id="dash-active-commands" style="font-size: 0.79rem; color: var(--muted); margin-top: 6px;"></div>
       </div>
 
       <div id="dash-active-sos-banner" class="panel-card hidden" style="border-color: #fca5a5; background: #fef2f2;">
@@ -129,6 +131,7 @@
             <div id="dash-active-sos-meta" style="font-size: 0.88rem; color: #7f1d1d; margin-top: 4px;"></div>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" id="dash-escalate-sos-btn" class="btn btn-danger hidden">🚓 Escalate to Level 2</button>
             <a id="dash-call-112-btn" href="tel:112" class="btn btn-danger hidden">📞 Call 112 (Emergency)</a>
             <button type="button" class="btn btn-purple" data-nav="sos">Open SOS Console</button>
           </div>
@@ -222,11 +225,63 @@
                 </div>
               </div>
               <div class="form-group">
-                <label for="prof-keywords-input">Custom Voice SOS Trigger Phrases (comma-separated)</label>
-                <input id="prof-keywords-input" class="form-control" placeholder="help me,save me,sos,bachao" />
+                <label for="prof-keywords-input">Additional Level 1 Fallback Phrases (comma-separated)</label>
+                <input id="prof-keywords-input" class="form-control" placeholder="save me,sos,bachao" />
               </div>
               <button type="submit" class="btn btn-purple">Save Changes</button>
             </form>
+          </div>
+
+          <div class="panel-card" id="custom-voice-commands-card">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;">
+              <div>
+                <h3 style="margin-bottom: 2px;">🗣️ Custom Voice Commands (Always Active Voice Guard)</h3>
+                <p style="font-size: 0.83rem; color: var(--muted);">Set distinct spoken commands for Level 1 (Personal SOS) and Level 2 (Police Escalation). Speak &amp; verify changes with your microphone before saving.</p>
+              </div>
+              <span id="cmd-active-badge" class="status-badge badge-purple">Custom Ready</span>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+              <div class="form-group" style="margin-bottom: 0;">
+                <label for="cmd-level1-input">Level 1 — Personal SOS (Contacts Alert)</label>
+                <input id="cmd-level1-input" class="form-control" maxlength="50" placeholder="HELP ME" />
+                <div style="font-size: 0.76rem; color: var(--muted); margin-top: 4px;">Example: <code>HELP ME</code> or <code>ANGEL</code></div>
+              </div>
+              <div class="form-group" style="margin-bottom: 0;">
+                <label for="cmd-level2-input">Level 2 — Police Escalation (High-Risk)</label>
+                <input id="cmd-level2-input" class="form-control" maxlength="50" placeholder="HELP ME POLICE" />
+                <div style="font-size: 0.76rem; color: var(--muted); margin-top: 4px;">Always prioritized over Level 1</div>
+              </div>
+            </div>
+
+            <div id="cmd-validation-box" class="cmd-validation-box hidden"></div>
+
+            <div id="cmd-singleword-ack-wrap" class="cmd-warning-box hidden">
+              <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 0.84rem;">
+                <input id="cmd-singleword-ack" type="checkbox" style="margin-top: 3px;" />
+                <span>⚠️ <strong>Single-word command warning:</strong> Short single words can trigger accidentally in everyday speech. I understand the false-trigger risk.</span>
+              </label>
+            </div>
+
+            <div class="cmd-test-box">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <strong style="font-size: 0.86rem;">🎤 Microphone Command Verification (Safe Test Mode — No SOS Created)</strong>
+                <span id="cmd-test-badge" class="status-badge badge-amber">Not Tested</span>
+              </div>
+              <div id="cmd-test-status" style="font-size: 0.83rem; color: var(--muted); margin-top: 6px;">
+                Tap Test Level 1 or Test Level 2 and speak your phrase clearly to verify recognition before saving.
+              </div>
+              <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">
+                <button type="button" id="test-cmd-l1-btn" class="btn btn-outline-emerald">🎤 Test Level 1</button>
+                <button type="button" id="test-cmd-l2-btn" class="btn btn-outline-emerald">🎤 Test Level 2</button>
+                <button type="button" id="stop-cmd-test-btn" class="btn btn-danger hidden">⏹ Stop Test</button>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px;">
+              <button type="button" id="save-voice-cmds-btn" class="btn btn-purple">💾 Save Voice Commands</button>
+              <button type="button" id="restore-voice-cmds-btn" class="btn" style="background: #f1f5f9; color: #334155; border: 1px solid var(--border);">↺ Restore Defaults</button>
+            </div>
           </div>
 
           <div class="panel-card" id="apk-server-card" style="display: none;">
@@ -486,7 +541,8 @@
               </div>
               <div>
                 <span class="voice-telemetry-label">Voice Commands</span>
-                <div style="font-size: 0.78rem; color: #cbd5e1;"><code>"HELP ME"</code> (L1) • <code>"HELP ME POLICE"</code> (L2)<span id="voice-keywords-display" class="hidden"></span></div>
+                <div id="sos-voice-cmds-display" style="font-size: 0.78rem; color: #cbd5e1;"><code>"HELP ME"</code> (L1) • <code>"HELP ME POLICE"</code> (L2)<span id="voice-keywords-display" class="hidden"></span></div>
+                <button type="button" class="btn" data-nav="profile" style="margin-top: 6px; padding: 4px 10px; font-size: 0.74rem; background: #27272a; color: #e2e8f0; border: 1px solid #3f3f46;">⚙️ Customize Commands</button>
               </div>
             </div>
 
@@ -558,6 +614,7 @@
               </div>
             </div>
             <div style="margin-top: 12px; display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;">
+              <button type="button" id="escalate-sos-btn" class="btn btn-danger hidden">🚓 Escalate to Level 2 (Police)</button>
               <button type="button" id="active-end-sos-btn" class="btn btn-emerald">✅ End SOS</button>
             </div>
           </div>
@@ -644,6 +701,28 @@
       </div>
     </section>
   </main>
+
+  <div id="voice-consent-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="voice-consent-title">
+    <div class="modal-card">
+      <h3 id="voice-consent-title" style="margin-bottom: 8px;">🗣️ Enable Always Active Voice Guard</h3>
+      <p style="font-size: 0.9rem; color: var(--muted); margin-bottom: 12px;">
+        ProtectHer Voice Guard listens continuously <strong>only when you turn it on</strong>, so you can trigger an SOS hands-free with your Level 1 and Level 2 voice commands.
+      </p>
+      <ul style="padding-left: 18px; font-size: 0.85rem; color: #334155; display: grid; gap: 6px; margin-bottom: 14px;">
+        <li>An ongoing Android status notification remains visible with a one-tap <strong>Disable</strong> button.</li>
+        <li>Microphone speech is used strictly to match your configured safety commands — no audio recordings are attached or emailed in SOS alerts.</li>
+        <li>Android security policies stop background microphone capture after a device reboot or force-stop until you re-enable Voice Guard in the app.</li>
+      </ul>
+      <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 0.86rem; background: #f8fafc; padding: 10px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 14px; cursor: pointer;">
+        <input id="voice-consent-checkbox" type="checkbox" style="margin-top: 3px;" />
+        <span>I understand and consent to enabling Always Active Voice Guard listening.</span>
+      </label>
+      <div style="display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;">
+        <button type="button" id="voice-consent-cancel" class="btn" style="background: #f1f5f9; color: #334155;">Cancel</button>
+        <button type="button" id="voice-consent-confirm" class="btn btn-emerald">Allow Permissions &amp; Enable</button>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast-banner hidden"></div>
 

@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import nodemailer from 'nodemailer';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp } from '../src/app.js';
 import { initDatabase } from '../src/db.js';
-import { classifyVoiceCommand } from '../src/voiceCommands.js';
+import { verifyMessagingStatus } from '../src/notifications.js';
+import { classifyVoiceCommand, validateVoiceCommands } from '../src/voiceCommands.js';
 
 describe('ProtectHer (She Protect) API Integration Tests', () => {
   let server;
@@ -336,6 +338,136 @@ describe('ProtectHer (She Protect) API Integration Tests', () => {
     // Invalid or partial-word utterances must not trigger SOS
     assert.equal(classifyVoiceCommand('hello friend how are you').matched, false);
     assert.equal(classifyVoiceCommand('I felt helpless yesterday').matched, false);
+
+    // Custom Level 1 ("ANGEL") and Level 2 ("CALL POLICE") validation & classification
+    assert.equal(validateVoiceCommands('SAME PHRASE', 'same phrase').valid, false);
+    assert.equal(validateVoiceCommands('MY CODE', 'CODE').valid, false);
+    const singleWordVal = validateVoiceCommands('ANGEL', 'CALL POLICE');
+    assert.equal(singleWordVal.valid, true);
+    assert.equal(singleWordVal.requiresSingleWordAck, true);
+    assert.equal(singleWordVal.isSingleWordLevel1, true);
+    assert.ok(singleWordVal.warnings.length >= 1);
+
+    const customL1 = classifyVoiceCommand('Angel please', { level1Command: 'ANGEL', level2Command: 'CALL POLICE', customKeywords: '' });
+    assert.equal(customL1.matched, true);
+    assert.equal(customL1.level, 1);
+    assert.equal(customL1.command, 'ANGEL');
+
+    const customL2 = classifyVoiceCommand('Angel call police now', { level1Command: 'ANGEL', level2Command: 'CALL POLICE', customKeywords: '' });
+    assert.equal(customL2.matched, true);
+    assert.equal(customL2.level, 2);
+    assert.equal(customL2.command, 'CALL POLICE');
+
+    // Similar phrases trigger warning & partial words never false-trigger
+    const similarVal = validateVoiceCommands('HELP STOP', 'HELP SHOP');
+    assert.equal(similarVal.valid, true);
+    assert.ok(similarVal.warnings.some((w) => w.toLowerCase().includes('similar')));
+    assert.equal(classifyVoiceCommand('Anger room', { level1Command: 'ANGEL', level2Command: 'CALL POLICE', customKeywords: '' }).matched, false);
+  });
+
+  it('supports custom Level 1 / Level 2 voice command configuration, single-word acknowledgement, restore defaults, authorization, duplicate Level 2 prevention, and /api/sos/:id/escalate', async () => {
+    assert.equal((await fetch(`${baseUrl}/api/voice-commands`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/sos/1/escalate`, { method: 'POST' })).status, 401);
+
+    const { cookie } = await loginAs('user@protecther.local', 'Password@123', 'user');
+    const lawyerAuth = await loginAs('lawyer@protecther.local', 'Password@123', 'lawyer');
+
+    const getRes = await fetch(`${baseUrl}/api/voice-commands`, { headers: { Cookie: cookie } });
+    assert.equal(getRes.status, 200);
+    const initial = await getRes.json();
+    assert.equal(initial.level1_command, 'HELP ME');
+    assert.equal(initial.level2_command, 'HELP ME POLICE');
+
+    // Single-word command without acknowledgement must be rejected
+    const noAckRes = await fetch(`${baseUrl}/api/voice-commands`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ level1_command: 'ANGEL', level2_command: 'CALL POLICE', acknowledge_single_word: false })
+    });
+    assert.equal(noAckRes.status, 400);
+
+    // Identical Level 1 and Level 2 must be rejected
+    const sameRes = await fetch(`${baseUrl}/api/voice-commands`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ level1_command: 'EMERGENCY NOW', level2_command: 'EMERGENCY NOW', acknowledge_single_word: true })
+    });
+    assert.equal(sameRes.status, 400);
+
+    // Save custom commands with single-word ack
+    const saveRes = await fetch(`${baseUrl}/api/voice-commands`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ level1_command: 'ANGEL', level2_command: 'CALL POLICE', acknowledge_single_word: true })
+    });
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.level1_command, 'ANGEL');
+    assert.equal(saved.level2_command, 'CALL POLICE');
+
+    // Trigger custom Level 1 via SOS
+    const l1Form = new FormData();
+    l1Form.append('trigger_type', 'voice');
+    l1Form.append('voice_command', 'Angel');
+    l1Form.append('latitude', '12.3051');
+    l1Form.append('longitude', '76.6552');
+    const l1Res = await fetch(`${baseUrl}/api/sos`, { method: 'POST', headers: { Cookie: cookie }, body: l1Form });
+    assert.equal(l1Res.status, 201);
+    const l1Data = await l1Res.json();
+    assert.equal(l1Data.alert.emergency_level, 1);
+    assert.equal(l1Data.alert.voice_command, 'ANGEL');
+
+    // Unauthorized cross-user escalate (404) & resolve (403)
+    const unauthEsc = await fetch(`${baseUrl}/api/sos/${l1Data.alert.id}/escalate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: lawyerAuth.cookie },
+      body: JSON.stringify({ voice_command: 'CALL POLICE' })
+    });
+    assert.equal(unauthEsc.status, 404);
+    const unauthRes = await fetch(`${baseUrl}/api/sos/${l1Data.alert.id}/resolve`, {
+      method: 'POST',
+      headers: { Cookie: lawyerAuth.cookie }
+    });
+    assert.equal(unauthRes.status, 403);
+
+    // Explicitly escalate active Level 1 to Level 2
+    const escRes = await fetch(`${baseUrl}/api/sos/${l1Data.alert.id}/escalate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ latitude: 12.3055, longitude: 76.6559, voice_command: 'CALL POLICE' })
+    });
+    assert.equal(escRes.status, 200);
+    const escData = await escRes.json();
+    assert.equal(escData.escalated, true);
+    assert.equal(escData.alert.id, l1Data.alert.id);
+    assert.equal(escData.alert.emergency_level, 2);
+    assert.equal(escData.alert.voice_command, 'CALL POLICE');
+
+    // Duplicate Level 2 within 15s is blocked with 409
+    const dupL2Form = new FormData();
+    dupL2Form.append('trigger_type', 'voice');
+    dupL2Form.append('voice_command', 'CALL POLICE');
+    const dupL2Res = await fetch(`${baseUrl}/api/sos`, { method: 'POST', headers: { Cookie: cookie }, body: dupL2Form });
+    assert.equal(dupL2Res.status, 409);
+
+    // Resolve SOS and restore defaults cleanly
+    const resDone = await fetch(`${baseUrl}/api/sos/${l1Data.alert.id}/resolve`, {
+      method: 'POST',
+      headers: { Cookie: cookie }
+    });
+    assert.equal(resDone.status, 200);
+    const resDoneBody = await resDone.json();
+    assert.equal(resDoneBody.alert.status, 'Resolved');
+
+    const restoreRes = await fetch(`${baseUrl}/api/voice-commands`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ restore_defaults: true })
+    });
+    assert.equal(restoreRes.status, 200);
+    const restored = await restoreRes.json();
+    assert.equal(restored.level1_command, 'HELP ME');
+    assert.equal(restored.level2_command, 'HELP ME POLICE');
   });
 
   it('supports two-level voice SOS, exact SMS format, no audio attachments, honest email/SMS failures, and no-fake-GPS/police', async () => {
@@ -455,8 +587,8 @@ describe('ProtectHer (She Protect) API Integration Tests', () => {
       });
       assert.equal(dupRes.status, 409);
 
-      // Level 2 ("HELP ME POLICE") escalates without creating a duplicate Level 1,
-      // handles missing GPS without fake coordinates, and never sends SMS to 112
+      // Level 2 ("HELP ME POLICE") escalates existing active Level 1 alert in-place without duplicating,
+      // and never sends SMS to 112
       const l2Form = new FormData();
       l2Form.append('trigger_type', 'voice');
       l2Form.append('voice_command', 'HELP ME POLICE');
@@ -465,20 +597,18 @@ describe('ProtectHer (She Protect) API Integration Tests', () => {
         headers: { Cookie: userCookie },
         body: l2Form
       });
-      assert.equal(l2Res.status, 201);
+      assert.equal(l2Res.status, 200);
       const l2Body = await l2Res.json();
+      assert.equal(l2Body.escalated, true);
+      assert.equal(l2Body.alert.id, l1Body.alert.id);
       assert.equal(l2Body.alert.emergency_level, 2);
       assert.equal(l2Body.alert.emergency_type, 'High-Risk Emergency');
       assert.equal(l2Body.alert.voice_command, 'HELP ME POLICE');
-      assert.equal(l2Body.alert.latitude, null);
-      assert.equal(l2Body.alert.longitude, null);
-      assert.equal(l2Body.alert.map_link, '');
       assert.equal(l2Body.policeDispatchConfirmed, false);
       assert.equal(l2Body.notifications.length, 3);
       assert.ok(l2Body.notifications.some((n) => n.delivery_status.includes('Call 112 Directly')));
-      assert.equal(sentEmails[1].subject, 'SHE PROTECT – HIGH PRIORITY EMERGENCY ALERT');
+      assert.equal(sentEmails[1].subject, 'SHE PROTECT – LEVEL 2 ESCALATION EMERGENCY ALERT');
       assert.ok(sentEmails[1].text.includes('Emergency Level: LEVEL 2'));
-      assert.ok(sentEmails[1].text.includes('GPS Coordinates: Location unavailable'));
       assert.equal(sentSms.length, 2);
       assert.ok(sentSms[1].message.includes('Emergency Level: LEVEL 2'));
 
@@ -512,7 +642,7 @@ describe('ProtectHer (She Protect) API Integration Tests', () => {
 
       // Verify GET /api/sos returns enriched alerts with notifications and trail
       const sosHistory = await fetch(`${url}/api/sos`, { headers: { Cookie: userCookie } }).then((r) => r.json());
-      assert.ok(sosHistory.alerts.length >= 3);
+      assert.ok(sosHistory.alerts.length >= 2);
       assert.ok(Array.isArray(sosHistory.alerts[0].notifications));
       assert.ok(Array.isArray(sosHistory.alerts[0].trail));
     } finally {
@@ -693,5 +823,205 @@ describe('ProtectHer (She Protect) API Integration Tests', () => {
       await new Promise((resolve) => smtpServer.close(resolve));
       fs.rmSync(tempDirSmtp, { recursive: true, force: true });
     }
+  });
+
+  it('distinguishes Backend Connected, SMTP Configuration Error, Backend Offline, SMS Unavailable, and GPS Success/Failure accurately', async () => {
+    // 1. SMTP failure / auth error reported cleanly without exposing credentials
+    const failTransporter = {
+      async verify() {
+        throw new Error('535-5.7.8 Invalid Gmail App Password user@secret.com abcdefghijklmnopqrstuvwxyz');
+      },
+      async sendMail() {
+        throw new Error('535 Authentication failed');
+      }
+    };
+    const failApp = createApp({ dbPath: ':memory:', uploadDir: fs.mkdtempSync(path.join(os.tmpdir(), 'protecther-smtp-err-')), emailTransporter: failTransporter });
+    const failServer = await new Promise((resolve) => {
+      const s = failApp.app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const failUrl = `http://127.0.0.1:${failServer.address().port}`;
+    try {
+      const loginRes = await fetch(`${failUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'user@protecther.local', password: 'Password@123', role: 'user' })
+      });
+      const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+      const smtpErrRes = await fetch(`${failUrl}/api/system/messaging-status?verify=1`, { headers: { Cookie: cookie } });
+      assert.equal(smtpErrRes.status, 200);
+      const smtpErrBody = await smtpErrRes.json();
+      assert.equal(smtpErrBody.backendConnected, true);
+      assert.equal(smtpErrBody.emailState, 'SMTP_CONFIG_ERROR');
+      assert.equal(smtpErrBody.smtpVerified, false);
+      assert.ok(smtpErrBody.emailReason.includes('SMTP Configuration Error'));
+      assert.ok(!smtpErrBody.emailReason.includes('abcdefghijklmnopqrstuvwxyz'));
+
+      // Direct ok transporter verifies Backend Connected
+      const okCheck = await verifyMessagingStatus({
+        verifySmtp: true,
+        customTransporter: { async verify() { return true; } }
+      });
+      assert.equal(okCheck.backendConnected, true);
+      assert.equal(okCheck.emailState, 'BACKEND_CONNECTED');
+      assert.equal(okCheck.smtpVerified, true);
+      assert.ok(okCheck.emailReason.includes('Backend Connected'));
+
+      // GPS Failure (invalid / missing coordinates rejected cleanly on /location; missing on /sos stays null)
+      const manualNoGps = new FormData();
+      manualNoGps.append('trigger_type', 'manual');
+      manualNoGps.append('latitude', 'not-a-coord');
+      const noGpsRes = await fetch(`${failUrl}/api/sos`, { method: 'POST', headers: { Cookie: cookie }, body: manualNoGps });
+      assert.equal(noGpsRes.status, 201);
+      const noGpsData = await noGpsRes.json();
+      assert.equal(noGpsData.alert.latitude, null);
+      assert.equal(noGpsData.alert.map_link, '');
+      assert.equal(noGpsData.emailSummary.state, 'EMAIL_FAILED');
+
+      const badLocRes = await fetch(`${failUrl}/api/sos/${noGpsData.alert.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ latitude: 999, longitude: 75.0 })
+      });
+      assert.equal(badLocRes.status, 400);
+
+      // GPS Success updates live coordinates & map link cleanly
+      const goodLocRes = await fetch(`${failUrl}/api/sos/${noGpsData.alert.id}/location`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ latitude: 12.305123, longitude: 76.655211 })
+      });
+      assert.equal(goodLocRes.status, 200);
+      const goodLocData = await goodLocRes.json();
+      assert.equal(goodLocData.alert.latitude, 12.305123);
+      assert.equal(goodLocData.alert.map_link, 'https://www.google.com/maps?q=12.305123,76.655211');
+    } finally {
+      await new Promise((resolve) => failServer.close(resolve));
+      failApp.db.close();
+    }
+
+    // 2. Standalone APK fetch wrapper: Backend Offline (503) & SMS Unavailable / SIM Not Ready
+    const standaloneSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'standalone-api.js'), 'utf8');
+    const store = new Map();
+    const mockWindow = {
+      location: { hostname: 'appassets.androidplatform.net', origin: 'https://appassets.androidplatform.net', protocol: 'https:' },
+      fetch: async () => { throw new Error('ECONNREFUSED'); },
+      ProtectHerDispatch: {
+        hasSmsPermission: () => true,
+        getSmsDiagnosticsJson: () => JSON.stringify({
+          hasSmsPermission: true,
+          simReady: false,
+          simState: 'SIM absent',
+          smsCategory: 'SIM_NOT_READY',
+          statusText: 'SIM Not Ready (SIM absent)'
+        })
+      }
+    };
+    const sandbox = {
+      window: mockWindow,
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: (k) => store.delete(k)
+      },
+      URL,
+      Headers,
+      Response,
+      FormData,
+      FileReader: class {},
+      Blob
+    };
+    vm.runInNewContext(standaloneSrc, sandbox);
+
+    // Offline standalone mode -> honest Backend Offline + SIM Not Ready
+    await mockWindow.fetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'user@protecther.local', password: 'Password@123', role: 'user' })
+    });
+    const offlineMe = await (await mockWindow.fetch('/api/auth/me')).json();
+    assert.equal(offlineMe.messagingStatus.backendConnected, false);
+    assert.equal(offlineMe.messagingStatus.emailState, 'BACKEND_OFFLINE');
+    assert.ok(offlineMe.messagingStatus.emailReason.startsWith('Backend Offline'));
+    assert.equal(offlineMe.messagingStatus.smsConfigured, false);
+    assert.equal(offlineMe.messagingStatus.smsReason, 'SIM Not Ready (SIM absent)');
+
+    // Configured unreachable remote server -> explicit 503 Backend server offline
+    store.set('protecther_server_url', 'http://127.0.0.1:59999');
+    const unreachableRes = await mockWindow.fetch('/api/auth/me');
+    assert.equal(unreachableRes.status, 503);
+    const unreachableBody = await unreachableRes.json();
+    assert.ok(unreachableBody.error.includes('Backend server offline'));
+  });
+
+  it('allows Android WebView CORS + Private Network Access on /api/health, bypasses stale localStorage on explicit health probes, and separates health from auth', async () => {
+    // 1. CORS & Private Network Access preflight + GET from WebView virtual host
+    const preflight = await fetch(`${baseUrl}/api/health`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://appassets.androidplatform.net',
+        'Access-Control-Request-Private-Network': 'true'
+      }
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://appassets.androidplatform.net');
+    assert.equal(preflight.headers.get('access-control-allow-private-network'), 'true');
+
+    const healthRes = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://appassets.androidplatform.net' }
+    });
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get('access-control-allow-private-network'), 'true');
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+
+    // 2. Explicit remote fetch must bypass stale protecther_server_url, normalize URLs, and separate health from 401 auth
+    const standaloneSrc = fs.readFileSync(path.join(process.cwd(), 'public', 'js', 'standalone-api.js'), 'utf8');
+    const store = new Map([['protecther_server_url', 'http://192.168.99.99:3000']]);
+    const mockWindow = {
+      location: { hostname: 'appassets.androidplatform.net', origin: 'https://appassets.androidplatform.net', protocol: 'https:' },
+      fetch: (input, init) => fetch(input, {
+        ...init,
+        headers: {
+          ...(init?.headers || {}),
+          Origin: 'https://appassets.androidplatform.net'
+        }
+      })
+    };
+    vm.runInNewContext(standaloneSrc, {
+      window: mockWindow,
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: (k) => store.delete(k)
+      },
+      URL,
+      Headers,
+      Response,
+      FormData,
+      Blob,
+      FileReader: class {},
+      AbortController,
+      setTimeout,
+      clearTimeout
+    });
+
+    const normLocal = mockWindow.ProtectHerNet.normalizeServerUrl(' 127.0.0.1:3000/api/health/ ');
+    assert.equal(normLocal.ok, true);
+    assert.equal(normLocal.url, 'http://127.0.0.1:3000');
+    assert.equal(normLocal.error, '');
+    assert.equal(mockWindow.ProtectHerNet.normalizeServerUrl('http://example.com:3000').ok, false);
+
+    // Even with stale URL in localStorage, explicit health probe hits live test backend and succeeds
+    const explicitHealth = await mockWindow.fetch(`${baseUrl}/api/health`);
+    assert.equal(explicitHealth.status, 200);
+    const explicitData = await explicitHealth.json();
+    assert.equal(explicitData.ok, true);
+    assert.equal(explicitData.service, 'ProtectHer / She Protect');
+
+    // Public health passes even when auth token is invalid (401 on messaging-status) -> connected=true, authenticated=false
+    const probeUnauth = await mockWindow.ProtectHerNet.probeBackendConnection(baseUrl, 'invalid-token');
+    assert.equal(probeUnauth.connected, true);
+    assert.equal(probeUnauth.authenticated, false);
+    assert.ok(probeUnauth.statusText.includes('Backend Connected'));
   });
 });
