@@ -2,9 +2,11 @@ package com.protecther.sheprotect;
 
 import android.Manifest;
 import android.app.PendingIntent;
+import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import android.provider.Telephony;
@@ -119,6 +121,47 @@ public class SmsDispatcher {
             + "Please contact the user and provide assistance.";
     }
 
+    private static int resolveActiveSimState(TelephonyManager tm) {
+        if (tm == null) return TelephonyManager.SIM_STATE_UNKNOWN;
+        int primary = tm.getSimState();
+        if (primary == TelephonyManager.SIM_STATE_READY) return primary;
+        if (Build.VERSION.SDK_INT >= 26) {
+            for (int slot = 0; slot < 2; slot++) {
+                try {
+                    int slotState = tm.getSimState(slot);
+                    if (slotState == TelephonyManager.SIM_STATE_READY) {
+                        return slotState;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return primary;
+    }
+
+    private static boolean hasSmsAppOrRole(Context context) {
+        try {
+            String legacyPkg = Telephony.Sms.getDefaultSmsPackage(context);
+            if (legacyPkg != null && !legacyPkg.trim().isEmpty()) return true;
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                RoleManager rm = context.getSystemService(RoleManager.class);
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_SMS)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            Intent smsIntent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:12345"));
+            return smsIntent.resolveActivity(context.getPackageManager()) != null;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     public static JSONObject getDiagnostics(Context context) {
         JSONObject obj = new JSONObject();
         try {
@@ -126,10 +169,15 @@ public class SmsDispatcher {
             boolean hasTelephony = context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
             boolean airplaneMode = Settings.Global.getInt(context.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
             TelephonyManager tm = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
-            int simState = tm != null ? tm.getSimState() : TelephonyManager.SIM_STATE_UNKNOWN;
+            int simState = resolveActiveSimState(tm);
             boolean simReady = simState == TelephonyManager.SIM_STATE_READY;
             int subId = Build.VERSION.SDK_INT >= 24 ? SubscriptionManager.getDefaultSmsSubscriptionId() : -1;
-            String defaultSmsApp = Telephony.Sms.getDefaultSmsPackage(context);
+            String defaultSmsApp = null;
+            try {
+                defaultSmsApp = Telephony.Sms.getDefaultSmsPackage(context);
+            } catch (Throwable ignored) {
+            }
+            boolean hasSmsHandler = hasSmsAppOrRole(context);
             String operator = tm != null && tm.getNetworkOperatorName() != null ? tm.getNetworkOperatorName() : "";
 
             String smsCategory = "READY";
@@ -146,9 +194,9 @@ public class SmsDispatcher {
             } else if (!simReady) {
                 smsCategory = "SIM_NOT_READY";
                 statusText = "SIM Not Ready (" + getSimStateLabel(simState) + ")";
-            } else if (defaultSmsApp == null || defaultSmsApp.trim().isEmpty()) {
+            } else if (!hasSmsHandler) {
                 smsCategory = "OUTGOING_SMS_UNAVAILABLE";
-                statusText = "Outgoing SMS Service Unavailable (No default SMS app configured)";
+                statusText = "Outgoing SMS Service Unavailable (No default SMS app available)";
             } else if (!operator.trim().isEmpty()) {
                 statusText = "Ready (Android SIM — " + operator + ")";
             }
@@ -159,7 +207,7 @@ public class SmsDispatcher {
             obj.put("simReady", simReady);
             obj.put("simState", getSimStateLabel(simState));
             obj.put("defaultSmsSubId", subId);
-            obj.put("defaultSmsApp", defaultSmsApp != null ? defaultSmsApp : "");
+            obj.put("defaultSmsApp", defaultSmsApp != null ? defaultSmsApp : (hasSmsHandler ? "SMS Role Active" : ""));
             obj.put("operatorName", operator);
             obj.put("smsCategory", smsCategory);
             obj.put("statusText", statusText);
@@ -176,10 +224,9 @@ public class SmsDispatcher {
             boolean hasTelephony = context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY);
             boolean airplaneMode = Settings.Global.getInt(context.getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
             TelephonyManager tm = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
-            int simState = tm != null ? tm.getSimState() : TelephonyManager.SIM_STATE_UNKNOWN;
+            int simState = resolveActiveSimState(tm);
             boolean simReady = simState == TelephonyManager.SIM_STATE_READY;
             int subId = Build.VERSION.SDK_INT >= 24 ? SubscriptionManager.getDefaultSmsSubscriptionId() : -1;
-            String defaultSmsApp = Telephony.Sms.getDefaultSmsPackage(context);
 
             result.put("smsPermissionGranted", hasPerm);
             result.put("hasTelephony", hasTelephony);
@@ -210,12 +257,6 @@ public class SmsDispatcher {
                 result.put("smsQueued", 0);
                 result.put("smsCategory", "SIM_NOT_READY");
                 result.put("failReason", "SIM Not Ready (" + getSimStateLabel(simState) + ")");
-                return result;
-            }
-            if (defaultSmsApp == null || defaultSmsApp.trim().isEmpty()) {
-                result.put("smsQueued", 0);
-                result.put("smsCategory", "OUTGOING_SMS_UNAVAILABLE");
-                result.put("failReason", "Outgoing SMS Service Unavailable (No default SMS app / code 32)");
                 return result;
             }
 

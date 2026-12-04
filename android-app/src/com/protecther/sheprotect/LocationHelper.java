@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -80,7 +81,15 @@ public class LocationHelper {
     public static boolean isLocationEnabled(Context context) {
         LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return false;
-        return lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        if (Build.VERSION.SDK_INT >= 28) {
+            return lm.isLocationEnabled();
+        }
+        return isLegacyLocationEnabled(lm);
+    }
+
+    private static boolean isLegacyLocationEnabled(LocationManager lm) {
+        return lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+            || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
     }
 
     public static LocationSnapshot getLastValidLocation(Context context) {
@@ -196,11 +205,14 @@ public class LocationHelper {
 
         mainHandler.post(() -> {
             try {
-                if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, listener, Looper.getMainLooper());
+                if (Build.VERSION.SDK_INT >= 31 && lm.isProviderEnabled("fused")) {
+                    lm.requestSingleUpdate("fused", listener, Looper.getMainLooper());
                 }
                 if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                     lm.requestSingleUpdate(LocationManager.NETWORK_PROVIDER, listener, Looper.getMainLooper());
+                }
+                if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                    lm.requestSingleUpdate(LocationManager.GPS_PROVIDER, listener, Looper.getMainLooper());
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Fresh location update failed", e);
@@ -270,6 +282,9 @@ public class LocationHelper {
         new Handler(Looper.getMainLooper()).post(() -> {
             try {
                 if (trackingManager != null && activeTrackingListener != null) {
+                    if (Build.VERSION.SDK_INT >= 31 && trackingManager.isProviderEnabled("fused")) {
+                        trackingManager.requestLocationUpdates("fused", 15_000L, 5f, activeTrackingListener, Looper.getMainLooper());
+                    }
                     if (trackingManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                         trackingManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 5f, activeTrackingListener, Looper.getMainLooper());
                     }

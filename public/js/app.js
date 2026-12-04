@@ -313,6 +313,7 @@ function updateGpsBanner() {
   if (state.coords.source === 'gps' && !isCoordsFresh()) {
     state.coords = { lat: null, lng: null, source: 'error', error: 'Previous GPS fix expired (>120s); acquiring fresh fix', updatedAt: 0 };
   }
+  const locSettingsBtn = document.getElementById('open-location-settings-btn');
   if (isCoordsFresh()) {
     if (badge) {
       badge.className = 'mic-pill mic-listening';
@@ -321,14 +322,18 @@ function updateGpsBanner() {
     if (banner) {
       banner.innerHTML = `Latitude: <strong>${state.coords.lat}</strong>, Longitude: <strong>${state.coords.lng}</strong> &nbsp;•&nbsp; <a href="https://www.google.com/maps?q=${state.coords.lat},${state.coords.lng}" target="_blank" style="color: #60a5fa; text-decoration: underline;">Open in Google Maps</a>`;
     }
+    locSettingsBtn?.classList.add('hidden');
   } else if (state.coords.source === 'error' && state.coords.error) {
     if (badge) {
       badge.className = 'mic-pill mic-error';
       badge.textContent = 'GPS Unavailable';
     }
     if (banner) {
-      banner.textContent = `${state.coords.error} No fake coordinates will be sent.`;
+      const cleanErr = state.coords.error.replace(/\.+$/, '');
+      banner.textContent = `${cleanErr}. No fake coordinates will be sent.`;
     }
+    const canOpenSettings = Boolean(window.ProtectHerLocation?.openLocationSettings) && /disabled|permission|unavailable/i.test(state.coords.error);
+    locSettingsBtn?.classList.toggle('hidden', !canOpenSettings);
   } else {
     if (badge) {
       badge.className = 'mic-pill mic-off';
@@ -337,6 +342,7 @@ function updateGpsBanner() {
     if (banner) {
       banner.textContent = 'Acquiring GPS coordinates...';
     }
+    locSettingsBtn?.classList.add('hidden');
   }
   syncSafetyStatusUi();
 }
@@ -2300,6 +2306,12 @@ function bindEvents() {
 
   document.getElementById('mark-safe-btn')?.addEventListener('click', resolveActiveSos);
   document.getElementById('active-end-sos-btn')?.addEventListener('click', resolveActiveSos);
+  document.getElementById('open-location-settings-btn')?.addEventListener('click', () => {
+    window.ProtectHerLocation?.openLocationSettings?.();
+  });
+  document.getElementById('refresh-gps-btn')?.addEventListener('click', () => {
+    detectLocation();
+  });
 }
 
 (async function init() {

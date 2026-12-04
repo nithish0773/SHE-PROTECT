@@ -570,7 +570,9 @@ public class VoiceGuardService extends Service {
                 stopSelf();
                 return;
             }
-            if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+            if (error != SpeechRecognizer.ERROR_NO_MATCH
+                && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                && error != 11) {
                 broadcastError("SpeechRecognizer error code " + error);
             }
             scheduleRestartWithBackoff(sessionToken);

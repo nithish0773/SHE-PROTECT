@@ -546,6 +546,17 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openLocationSettings() {
+            if (!isTrustedBridgeCaller()) return;
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                } catch (Exception ignored) {
+                }
+            });
+        }
+
+        @JavascriptInterface
         @SuppressWarnings("deprecation")
         public void requestFreshLocation() {
             if (!isTrustedBridgeCaller() || !hasLocationPermission()) return;
@@ -569,11 +580,14 @@ public class MainActivity extends Activity {
                         @Override public void onProviderEnabled(String provider) {}
                         @Override public void onProviderDisabled(String provider) {}
                     };
-                    if (lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) {
-                        lm.requestSingleUpdate(android.location.LocationManager.GPS_PROVIDER, listener, android.os.Looper.getMainLooper());
+                    if (Build.VERSION.SDK_INT >= 31 && lm.isProviderEnabled("fused")) {
+                        lm.requestSingleUpdate("fused", listener, android.os.Looper.getMainLooper());
                     }
                     if (lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER)) {
                         lm.requestSingleUpdate(android.location.LocationManager.NETWORK_PROVIDER, listener, android.os.Looper.getMainLooper());
+                    }
+                    if (lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)) {
+                        lm.requestSingleUpdate(android.location.LocationManager.GPS_PROVIDER, listener, android.os.Looper.getMainLooper());
                     }
                 } catch (Exception e) {
                     Log.w(TAG, "Fresh location request failed", e);
